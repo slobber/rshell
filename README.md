@@ -21,11 +21,15 @@ RShell 是一个基于 Rust + egui 的跨平台 SSH / SFTP / WSL / RDP 工作台
 - SSH 密码、RShell 托管私钥、文件系统私钥与 OpenSSH Agent 认证
 - SSH 主机密钥 TOFU 校验，指纹持久化到 SQLite
 - VT100 终端解析、ANSI 颜色、滚动回看、PTY resize 与直接键盘输入
+- 终端 IME 输入（中文等输入法提交文本直接发送到会话）
+- `Ctrl+Tab` / `Ctrl+Shift+Tab` 切换标签，`Alt+1..9` 直达标签
+- 双击选词、三击选行、`Shift+点击` 扩展选区
 - 终端配色主题（RShell Dark、Solarized Dark、Dracula、Paper）
 - 真实 SFTP 双栏浏览、上传/下载进度、远端编辑、chmod 与 MD5/SHA 校验
 - SFTP 本地/远端正栏路径可直接编辑并按回车跳转
 - 递归分栏树、可拖拽分隔条、Tab 拖拽到窗格四边拆分
 - 直接编辑、chmod、MD5 面板
+- `Ctrl+P` 命令面板：搜索命令，或按名称 / IP / 用户直接打开主机
 - 可折叠日志 / 传输 / 隧道控制台
 - SQLite 持久化主机树与设置
 - 可选软件密码、Argon2id 密钥派生、ChaCha20-Poly1305 字段加密
@@ -151,12 +155,17 @@ $env:RSHELL_DEBUG_SCENE = "sftp"   # terminal | sftp | split
 - 自动解锁密钥存放在操作系统凭据库，不随 SQLite 数据库迁移。
 - 迁移到新机器后，即使曾选择“永久记住”，首次打开仍要求输入软件密码。
 
-## 当前范围
+## 当前范围与下一步
 
-真实 SSH/SFTP 已完成第一版纵向切片。当前仍不包含：
+真实 SSH/SFTP 已完成第一版纵向切片。下一步优先把日常终端手感做到 Xshell 水平，
+再补齐会话导入、自动重连、日志与隧道能力；详细的竞品观察、优先级和版本节奏见
+[docs/roadmap.md](docs/roadmap.md)。
+
+当前仍不包含：
 
 - Jump host / ProxyJump、端口转发隧道与断线自动重连
 - 带口令私钥的解锁提示
+- 终端内查找、会话日志与关键字高亮
 - Windows/macOS 任务栏进度联动、安装器代码签名与自动更新
 
 RDP 使用独立的 IronRDP 连接器，后续还需要补齐剪贴板、动态尺寸协商、远程指针位图和音频等桌面能力。旧数据库中的 PSRP 主机会在加载时迁移为 RDP。

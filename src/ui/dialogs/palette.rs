@@ -119,9 +119,7 @@ pub(super) fn command_palette(
                     || label.to_ascii_lowercase().contains(&query)
                     || description.to_ascii_lowercase().contains(&query)
             })
-            .map(|(label, description, action)| {
-                (label.to_owned(), description.to_owned(), action)
-            }),
+            .map(|(label, description, action)| (label.to_owned(), description.to_owned(), action)),
     );
 
     egui::Window::new("Command Palette")

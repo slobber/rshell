@@ -71,9 +71,7 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                 });
                 let cursor_rect = tab
                     .terminal
-                    .with_screen(|screen| {
-                        (!screen.hide_cursor()).then(|| screen.cursor_position())
-                    })
+                    .with_screen(|screen| (!screen.hide_cursor()).then(|| screen.cursor_position()))
                     .flatten()
                     .map(|(row, col)| {
                         Rect::from_min_size(
@@ -543,18 +541,7 @@ fn is_word_char(character: char) -> bool {
     !character.is_whitespace()
         && !matches!(
             character,
-            '(' | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '"'
-                | '\''
-                | ','
-                | ';'
-                | '<'
-                | '>'
-                | '|'
+            '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';' | '<' | '>' | '|'
         )
 }
 
