@@ -1,9 +1,25 @@
 use std::collections::HashMap;
 
-use crate::domain::{AppSettings, LogLevel, TerminalColorTheme, ThemeMode};
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{
+    AppSettings, HighlightRule, LogLevel, ShortcutAction, TerminalColorTheme, ThemeMode,
+};
 use crate::i18n::Language;
 
 use super::ShellCoreApp;
+
+#[derive(Serialize, Deserialize, Default)]
+struct StoredHighlightRules {
+    #[serde(default)]
+    rules: Vec<StoredHighlightRule>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredHighlightRule {
+    keyword: String,
+    color: String,
+}
 
 impl ShellCoreApp {
     pub fn persist_hosts(&mut self) {
@@ -66,6 +82,15 @@ pub(super) fn apply_settings_map(settings: &mut AppSettings, values: &HashMap<St
     if let Some(value) = values.get("auto_scroll") {
         settings.auto_scroll = value != "false";
     }
+    if let Some(value) = values.get("session_logging") {
+        settings.session_logging = value == "true";
+    }
+    if let Some(value) = values.get("auto_reconnect") {
+        settings.auto_reconnect = value != "false";
+    }
+    if let Some(value) = values.get("highlight_rules") {
+        settings.highlight_rules = decode_highlight_rules(value);
+    }
     if let Some(value) = values.get("split_ratio") {
         settings.split_ratio = value.parse::<f32>().unwrap_or(0.5).clamp(0.2, 0.8);
     }
@@ -75,10 +100,68 @@ pub(super) fn apply_settings_map(settings: &mut AppSettings, values: &HashMap<St
     if let Some(value) = values.get("taskbar_attention") {
         settings.taskbar_attention = value != "false";
     }
+    if let Some(value) = values.get("copy_on_select") {
+        settings.copy_on_select = value == "true";
+    }
+    if let Some(value) = values.get("middle_click_paste") {
+        settings.middle_click_paste = value != "false";
+    }
+    for action in ShortcutAction::ALL {
+        if let Some(value) = values.get(&format!("shortcut.{}", action.key())) {
+            settings.shortcuts.set(action, value.clone());
+        }
+    }
+}
+
+fn encode_highlight_rules(rules: &[HighlightRule]) -> String {
+    let stored = StoredHighlightRules {
+        rules: rules
+            .iter()
+            .map(|rule| StoredHighlightRule {
+                keyword: rule.keyword.clone(),
+                color: format!(
+                    "#{:02x}{:02x}{:02x}",
+                    rule.color[0], rule.color[1], rule.color[2]
+                ),
+            })
+            .collect(),
+    };
+    toml::to_string(&stored).unwrap_or_default()
+}
+
+fn decode_highlight_rules(value: &str) -> Vec<HighlightRule> {
+    let Ok(stored) = toml::from_str::<StoredHighlightRules>(value) else {
+        return Vec::new();
+    };
+    stored
+        .rules
+        .into_iter()
+        .filter_map(|rule| {
+            let keyword = rule.keyword.trim().chars().take(100).collect::<String>();
+            if keyword.is_empty() {
+                return None;
+            }
+            let color = parse_hex_color(&rule.color)?;
+            Some(HighlightRule { keyword, color })
+        })
+        .take(50)
+        .collect()
+}
+
+fn parse_hex_color(value: &str) -> Option<[u8; 3]> {
+    let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
+    if hex.len() != 6 {
+        return None;
+    }
+    Some([
+        u8::from_str_radix(&hex[0..2], 16).ok()?,
+        u8::from_str_radix(&hex[2..4], 16).ok()?,
+        u8::from_str_radix(&hex[4..6], 16).ok()?,
+    ])
 }
 
 fn settings_map(settings: &AppSettings) -> HashMap<String, String> {
-    HashMap::from([
+    let mut map = HashMap::from([
         ("theme".to_owned(), settings.theme.as_str().to_owned()),
         (
             "terminal_theme".to_owned(),
@@ -109,6 +192,18 @@ fn settings_map(settings: &AppSettings) -> HashMap<String, String> {
         ),
         ("auto_scroll".to_owned(), settings.auto_scroll.to_string()),
         (
+            "session_logging".to_owned(),
+            settings.session_logging.to_string(),
+        ),
+        (
+            "auto_reconnect".to_owned(),
+            settings.auto_reconnect.to_string(),
+        ),
+        (
+            "highlight_rules".to_owned(),
+            encode_highlight_rules(&settings.highlight_rules),
+        ),
+        (
             "split_ratio".to_owned(),
             format!("{:.3}", settings.split_ratio),
         ),
@@ -120,7 +215,22 @@ fn settings_map(settings: &AppSettings) -> HashMap<String, String> {
             "taskbar_attention".to_owned(),
             settings.taskbar_attention.to_string(),
         ),
-    ])
+        (
+            "copy_on_select".to_owned(),
+            settings.copy_on_select.to_string(),
+        ),
+        (
+            "middle_click_paste".to_owned(),
+            settings.middle_click_paste.to_string(),
+        ),
+    ]);
+    for action in ShortcutAction::ALL {
+        map.insert(
+            format!("shortcut.{}", action.key()),
+            settings.shortcuts.get(action).to_owned(),
+        );
+    }
+    map
 }
 
 #[cfg(test)]
@@ -128,6 +238,45 @@ mod tests {
     use super::{apply_settings_map, settings_map};
     use crate::domain::AppSettings;
     use std::collections::HashMap;
+
+    #[test]
+    fn highlight_rules_round_trip() {
+        let settings = AppSettings {
+            highlight_rules: vec![crate::domain::HighlightRule {
+                keyword: "ERROR".to_owned(),
+                color: [255, 85, 85],
+            }],
+            ..AppSettings::default()
+        };
+
+        let map = settings_map(&settings);
+        let mut loaded = AppSettings::default();
+        apply_settings_map(&mut loaded, &map);
+
+        assert_eq!(loaded.highlight_rules, settings.highlight_rules);
+    }
+
+    #[test]
+    fn shortcuts_round_trip() {
+        let mut settings = AppSettings::default();
+        settings.shortcuts.set(
+            crate::domain::ShortcutAction::CloseTab,
+            "Ctrl+Shift+X".to_owned(),
+        );
+        settings
+            .shortcuts
+            .set(crate::domain::ShortcutAction::NextTab, String::new());
+
+        let map = settings_map(&settings);
+        let mut loaded = AppSettings::default();
+        apply_settings_map(&mut loaded, &map);
+
+        assert_eq!(loaded.shortcuts, settings.shortcuts);
+        assert!(loaded
+            .shortcuts
+            .get(crate::domain::ShortcutAction::NextTab)
+            .is_empty());
+    }
 
     #[test]
     fn ui_font_size_round_trips_and_clamps() {

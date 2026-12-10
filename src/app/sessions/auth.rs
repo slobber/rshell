@@ -1,8 +1,27 @@
 use crate::app::ShellCoreApp;
-use crate::domain::{Host, KeySource};
-use crate::ssh::SshAuthMaterial;
+use crate::domain::{find_host, ConnectionBackend, Host, KeySource};
+use crate::ssh::{JumpConnection, SshAuthMaterial};
 
 impl ShellCoreApp {
+    pub fn resolve_ssh_jump(&self, host: &Host) -> Result<Option<JumpConnection>, String> {
+        let Some(jump_id) = host.jump_host_id.filter(|id| *id != host.id) else {
+            return Ok(None);
+        };
+        let Some(jump) = find_host(&self.hosts, jump_id).cloned() else {
+            return Err("The configured jump host no longer exists".to_owned());
+        };
+        if jump.backend != ConnectionBackend::Ssh {
+            return Err("The configured jump host is not an SSH host".to_owned());
+        }
+        if jump.jump_host_id.is_some() {
+            return Err("Jump hosts cannot chain through another jump host".to_owned());
+        }
+        let auth = self
+            .resolve_ssh_auth(&jump)
+            .map_err(|error| format!("Jump host {}: {error}", jump.name))?;
+        Ok(Some(JumpConnection { host: jump, auth }))
+    }
+
     pub fn resolve_ssh_auth(&self, host: &Host) -> Result<SshAuthMaterial, String> {
         if host.credentials_unavailable {
             return Err("Stored credentials are unavailable; edit the host first".to_owned());

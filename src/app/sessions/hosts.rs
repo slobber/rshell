@@ -26,7 +26,11 @@ impl ShellCoreApp {
             secret: host.secret,
             folder_id: Some(host.folder_id),
             gateway: host.gateway,
+            jump_host_id: host.jump_host_id,
             environment: host.environment,
+            note: host.note,
+            startup_command: host.startup_command,
+            color: host.color,
             keep_alive: host.keep_alive.to_string(),
             quick: false,
             connect_after_save: false,
@@ -39,6 +43,8 @@ impl ShellCoreApp {
             _ => max_folder_id(&self.hosts) + 1,
         };
         let id = next_host_id(&self.hosts);
+        let mut draft = draft;
+        draft.jump_host_id = valid_jump_host_id(&self.hosts, draft.jump_host_id, id);
         let host = match host_from_draft(&draft, id, folder_id, None) {
             Ok(host) => host,
             Err(message) => {
@@ -88,6 +94,8 @@ impl ShellCoreApp {
         let was_connected = self.connected_hosts.contains(&host_id)
             || self.ssh.session_count_for_host(host_id) > 0
             || self.rdp.session_count_for_host(host_id) > 0;
+        let mut draft = draft;
+        draft.jump_host_id = valid_jump_host_id(&self.hosts, draft.jump_host_id, host_id);
         let mut updated = match host_from_draft(&draft, host_id, folder_id, Some(&existing)) {
             Ok(host) => host,
             Err(message) => {
@@ -115,12 +123,14 @@ impl ShellCoreApp {
             || existing.key_id != updated.key_id
             || existing.secret != updated.secret
             || existing.gateway != updated.gateway
+            || existing.jump_host_id != updated.jump_host_id
             || existing.keep_alive != updated.keep_alive
             || existing.backend != updated.backend
             || existing.wsl_distro != updated.wsl_distro;
         let endpoint_changed = existing.ip != updated.ip
             || existing.port != updated.port
             || existing.gateway != updated.gateway
+            || existing.jump_host_id != updated.jump_host_id
             || existing.backend != updated.backend
             || existing.os != updated.os
             || existing.wsl_distro != updated.wsl_distro;
@@ -221,6 +231,13 @@ impl ShellCoreApp {
         self.rdp.disconnect_host(host_id);
         self.connected_hosts.remove(&host_id);
         take_host(&mut self.hosts, host_id);
+        for folder in &mut self.hosts {
+            clear_jump_reference(folder, host_id);
+        }
+        self.recent_hosts.retain(|id| *id != host_id);
+        if let Some(storage) = &mut self.storage {
+            let _ = storage.forget_recent_host(host_id);
+        }
         if self.active_host_id == Some(host_id) {
             self.active_host_id = first_host_id(&self.hosts);
         }
@@ -260,6 +277,11 @@ impl ShellCoreApp {
 
         if take_folder(&mut self.hosts, folder_id).is_none() {
             return;
+        }
+        for removed_id in &host_ids {
+            for folder in &mut self.hosts {
+                clear_jump_reference(folder, *removed_id);
+            }
         }
         if self.active_tree_item.is_some_and(|item| match item {
             TreeItem::Host(id) => host_ids.contains(&id),
@@ -417,7 +439,15 @@ fn host_from_draft(
         } else {
             draft.gateway.clone()
         },
+        jump_host_id: if is_wsl || is_rdp {
+            None
+        } else {
+            draft.jump_host_id
+        },
         environment: draft.environment.clone(),
+        note: draft.note.trim().to_owned(),
+        startup_command: draft.startup_command.trim().to_owned(),
+        color: draft.color,
         keep_alive,
         backend: draft.backend,
         os: draft.os,
@@ -478,6 +508,30 @@ fn update_tab_titles(
     }
 }
 
+fn clear_jump_reference(folder: &mut HostFolder, removed_id: u64) {
+    for host in &mut folder.hosts {
+        if host.jump_host_id == Some(removed_id) {
+            host.jump_host_id = None;
+        }
+    }
+    for child in &mut folder.children {
+        clear_jump_reference(child, removed_id);
+    }
+}
+
+fn valid_jump_host_id(
+    folders: &[HostFolder],
+    jump_host_id: Option<u64>,
+    host_id: u64,
+) -> Option<u64> {
+    jump_host_id.filter(|id| {
+        *id != host_id
+            && find_host(folders, *id).is_some_and(|jump| {
+                jump.backend == ConnectionBackend::Ssh && jump.jump_host_id.is_none()
+            })
+    })
+}
+
 fn max_folder_id(folders: &[HostFolder]) -> u64 {
     folders
         .iter()
@@ -531,12 +585,14 @@ mod tests {
             auth: AuthKind::Key,
             key_source: KeySource::Managed,
             key_id: Some(7),
+            jump_host_id: Some(5),
             ..base_draft(ConnectionBackend::Rdp)
         };
         let host = host_from_draft(&draft, 1, 1, None).unwrap();
         assert_eq!(host.address(), "rdp:Administrator@10.0.0.2:3390");
         assert_eq!(host.auth, AuthKind::Password);
         assert_eq!(host.key_id, None);
+        assert_eq!(host.jump_host_id, None);
         assert_eq!(host.secret, "secret");
     }
 
@@ -576,6 +632,23 @@ mod tests {
             updated.rdp_mode,
             crate::domain::RdpConnectionMode::Compatibility
         );
+    }
+
+    #[test]
+    fn jump_host_must_be_a_direct_ssh_host() {
+        let ssh = host_from_draft(&base_draft(ConnectionBackend::Ssh), 2, 1, None).unwrap();
+        let mut chained = host_from_draft(&base_draft(ConnectionBackend::Ssh), 3, 1, None).unwrap();
+        chained.jump_host_id = Some(2);
+        let rdp = host_from_draft(&base_draft(ConnectionBackend::Rdp), 4, 1, None).unwrap();
+        let mut folder = HostFolder::new(1, "folder");
+        folder.hosts = vec![ssh, chained, rdp];
+        let folders = [folder];
+
+        assert_eq!(valid_jump_host_id(&folders, Some(2), 1), Some(2));
+        assert_eq!(valid_jump_host_id(&folders, Some(1), 1), None);
+        assert_eq!(valid_jump_host_id(&folders, Some(3), 1), None);
+        assert_eq!(valid_jump_host_id(&folders, Some(4), 1), None);
+        assert_eq!(valid_jump_host_id(&folders, Some(99), 1), None);
     }
 
     #[test]

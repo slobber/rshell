@@ -20,6 +20,7 @@ struct SettingsChanges {
     ui_font_size_changed: bool,
     terminal_theme_changed: bool,
     terminal_settings_changed: bool,
+    shortcuts_changed: bool,
     security_action: Option<SecurityAction>,
     lock_now: bool,
 }
@@ -31,6 +32,14 @@ pub(super) fn settings_window(
     lang: Language,
 ) {
     let mut changes = SettingsChanges::default();
+
+    if let Some(action) = app.shortcut_capture {
+        if let Some(captured) = crate::app::shortcuts::capture_key(ctx) {
+            crate::app::shortcuts::apply_captured(&mut app.settings.shortcuts, action, &captured);
+            app.shortcut_capture = None;
+            changes.shortcuts_changed = true;
+        }
+    }
 
     let (close_requested, _) = dialog_window(
         ctx,
@@ -49,6 +58,8 @@ pub(super) fn settings_window(
                     ui.set_width(ui.available_width());
                     appearance_settings(ui, app, palette, lang, &mut changes);
                     terminal_settings(ui, app, palette, lang, &mut changes);
+                    shortcut_settings(ui, app, palette, lang, &mut changes);
+                    highlight_settings(ui, app, palette, lang, &mut changes);
                     history_system_settings(ui, app, palette, lang, &mut changes);
                     security_settings(ui, app, ctx, palette, lang, &mut changes);
                 });
@@ -56,6 +67,9 @@ pub(super) fn settings_window(
     );
 
     app.settings_open = !close_requested;
+    if close_requested {
+        app.shortcut_capture = None;
+    }
     if let Some(theme) = changes.theme_action {
         if theme != app.settings.theme {
             app.settings.theme = theme;
@@ -74,6 +88,7 @@ pub(super) fn settings_window(
         || changes.fonts_changed
         || changes.ui_font_size_changed
         || changes.terminal_settings_changed
+        || changes.shortcuts_changed
         || changes.lock_now
     {
         app.persist_settings();
@@ -288,6 +303,162 @@ fn terminal_settings(
             &mut app.settings.auto_scroll,
             true,
         ) {
+            changes.terminal_settings_changed = true;
+        }
+        if settings_checkbox_row(
+            ui,
+            palette,
+            tr(lang, "copy_on_select"),
+            &mut app.settings.copy_on_select,
+            true,
+        ) {
+            changes.terminal_settings_changed = true;
+        }
+        if settings_checkbox_row(
+            ui,
+            palette,
+            tr(lang, "middle_click_paste"),
+            &mut app.settings.middle_click_paste,
+            true,
+        ) {
+            changes.terminal_settings_changed = true;
+        }
+        if settings_checkbox_row(
+            ui,
+            palette,
+            tr(lang, "session_logging"),
+            &mut app.settings.session_logging,
+            false,
+        ) {
+            changes.terminal_settings_changed = true;
+            app.sync_session_logging();
+        }
+        settings_row(ui, palette, tr(lang, "log_folder"), |ui| {
+            if secondary_button(ui, palette, tr(lang, "open_log_folder")).clicked() {
+                let _ = crate::session_log::open_directory(app.session_log.directory());
+            }
+        });
+        settings_note(ui, palette, tr(lang, "session_logging_hint"));
+        if settings_checkbox_row(
+            ui,
+            palette,
+            tr(lang, "auto_reconnect"),
+            &mut app.settings.auto_reconnect,
+            false,
+        ) {
+            changes.terminal_settings_changed = true;
+            if !app.settings.auto_reconnect {
+                app.cancel_all_reconnects();
+            }
+        }
+        settings_note(ui, palette, tr(lang, "auto_reconnect_hint"));
+    });
+}
+
+fn shortcut_settings(
+    ui: &mut Ui,
+    app: &mut ShellCoreApp,
+    palette: Palette,
+    lang: Language,
+    changes: &mut SettingsChanges,
+) {
+    settings_section(ui, palette, tr(lang, "shortcuts"), |ui| {
+        for action in crate::domain::ShortcutAction::ALL {
+            let capturing = app.shortcut_capture == Some(action);
+            settings_row(ui, palette, tr(lang, action.label_key()), |ui| {
+                let binding = app.settings.shortcuts.get(action);
+                let label = if capturing {
+                    tr(lang, "shortcut_capturing").to_owned()
+                } else if binding.is_empty() {
+                    tr(lang, "shortcut_unset").to_owned()
+                } else {
+                    binding.to_owned()
+                };
+                let response = ui.add_sized(
+                    [ui.available_width().min(280.0), 26.0],
+                    egui::Button::new(RichText::new(label).size(13.0).monospace().color(
+                        if capturing {
+                            palette.accent
+                        } else {
+                            palette.text_soft
+                        },
+                    ))
+                    .fill(if capturing {
+                        palette.accent_soft
+                    } else {
+                        palette.raised
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if capturing {
+                            palette.accent
+                        } else {
+                            palette.border
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(4)),
+                );
+                if response.clicked() {
+                    app.shortcut_capture = if capturing { None } else { Some(action) };
+                }
+                if app.shortcut_capture == Some(action) {
+                    response.request_focus();
+                }
+            });
+        }
+        if secondary_button(ui, palette, tr(lang, "shortcuts_reset")).clicked() {
+            app.settings.shortcuts = crate::domain::ShortcutBindings::default();
+            app.shortcut_capture = None;
+            changes.shortcuts_changed = true;
+        }
+        settings_note(ui, palette, tr(lang, "shortcuts_hint"));
+    });
+}
+
+fn highlight_settings(
+    ui: &mut Ui,
+    app: &mut ShellCoreApp,
+    palette: Palette,
+    lang: Language,
+    changes: &mut SettingsChanges,
+) {
+    settings_section(ui, palette, tr(lang, "highlight_rules"), |ui| {
+        let mut changed = false;
+        let mut remove = None;
+        for (index, rule) in app.settings.highlight_rules.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let input = TextInput::singleline(&mut rule.keyword)
+                    .desired_width(240.0)
+                    .hint_text(tr(lang, "highlight_keyword_hint"))
+                    .show(ui, palette, lang);
+                if input.changed() {
+                    changed = true;
+                }
+                if ui.color_edit_button_srgb(&mut rule.color).changed() {
+                    changed = true;
+                }
+                if icon_button(ui, palette, Icon::X, 12.0, tr(lang, "delete"), false).clicked() {
+                    remove = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove {
+            app.settings.highlight_rules.remove(index);
+            changed = true;
+        }
+        if app.settings.highlight_rules.len() < 50
+            && secondary_button(ui, palette, tr(lang, "add_highlight_rule")).clicked()
+        {
+            app.settings
+                .highlight_rules
+                .push(crate::domain::HighlightRule {
+                    keyword: String::new(),
+                    color: [255, 196, 0],
+                });
+            changed = true;
+        }
+        settings_note(ui, palette, tr(lang, "highlight_hint"));
+        if changed {
             changes.terminal_settings_changed = true;
         }
     });

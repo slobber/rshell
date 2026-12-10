@@ -209,6 +209,11 @@ pub(super) fn draw_host(
     };
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click_and_drag());
+    let response = if host.note.trim().is_empty() {
+        response
+    } else {
+        response.on_hover_text(host.note.clone())
+    };
     let is_selected = *ctx.selected_item == Some(TreeItem::Host(host.id))
         || (ctx.selected_item.is_none() && *ctx.selected == Some(host.id));
     if is_selected {
@@ -247,11 +252,13 @@ pub(super) fn draw_host(
         ui,
         host_icon(host),
         icon_rect,
-        if is_selected {
-            palette.accent
-        } else {
-            palette.text_soft
-        },
+        host.color
+            .map(|rgb| egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+            .unwrap_or(if is_selected {
+                palette.accent
+            } else {
+                palette.text_soft
+            }),
     );
     let clip = egui::Rect::from_min_max(
         egui::pos2(x + 24.0, rect.top()),
@@ -512,4 +519,8 @@ fn host_matches(host: &Host, search: &str) -> bool {
             .to_ascii_lowercase()
             .contains(&search.to_ascii_lowercase())
         || host.ip.contains(search)
+        || host
+            .note
+            .to_ascii_lowercase()
+            .contains(&search.to_ascii_lowercase())
 }

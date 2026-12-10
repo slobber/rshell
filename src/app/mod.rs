@@ -1,6 +1,7 @@
 mod bootstrap;
 mod command_history;
 mod file_actions;
+mod import;
 mod key_ops;
 mod persistence;
 mod queries;
@@ -8,12 +9,14 @@ mod rdp_events;
 mod runtime;
 mod security_flow;
 pub(crate) mod sessions;
+pub(crate) mod shortcuts;
 mod ssh_events;
 mod state;
 mod terminal_ops;
 mod transfers;
+mod tunnels;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crate::config::AppConfig;
@@ -24,7 +27,7 @@ use crate::domain::{
 use crate::fonts::FontCatalog;
 use crate::rdp::RdpManager;
 use crate::security::DataCipher;
-use crate::ssh::SshManager;
+use crate::ssh::{SshManager, TunnelMode};
 use crate::storage::{Persistence, SavedKeySummary, SecurityRecord};
 use crate::ui;
 
@@ -46,11 +49,16 @@ pub struct ShellCoreApp {
     pub applied_fonts: FontCache,
     pub runtime_theme: ThemeMode,
     pub hosts: Vec<HostFolder>,
+    pub recent_hosts: Vec<u64>,
     pub active_host_id: Option<u64>,
     pub active_tree_item: Option<TreeItem>,
     pub tree_rename: Option<TreeRename>,
     pub connected_hosts: HashSet<u64>,
     pub rdp_compat_retried: HashSet<u64>,
+    pub pending_reconnects: HashMap<u64, Instant>,
+    pub pending_startup_commands: HashMap<u64, (Instant, String)>,
+    pub reconnect_attempts: HashMap<u64, u32>,
+    pub manual_disconnects: HashSet<u64>,
     pub workspace: Workspace,
     pub next_tab_id: u64,
     pub next_aux_session_id: u64,
@@ -62,9 +70,16 @@ pub struct ShellCoreApp {
     pub log_selection: Option<LogSelection>,
     pub transfers: Vec<TransferTask>,
     pub tunnels: Vec<Tunnel>,
+    pub tunnel_mode: TunnelMode,
+    pub next_tunnel_id: u64,
+    pub tunnel_bind_address: String,
+    pub tunnel_bind_port: String,
+    pub tunnel_target_host: String,
+    pub tunnel_target_port: String,
     pub next_transfer_id: u64,
     pub ssh: SshManager,
     pub rdp: RdpManager,
+    pub session_log: crate::session_log::SessionLogger,
     pub broadcast: bool,
     pub toast: Option<(String, Instant)>,
     pub last_tick: Instant,
@@ -83,11 +98,18 @@ pub struct ShellCoreApp {
     pub command_history: Option<CommandHistoryDialog>,
     pub pending_command_history: Vec<(u64, String)>,
     pub settings_open: bool,
+    pub shortcut_capture: Option<crate::domain::ShortcutAction>,
     pub keyring_open: bool,
     pub snippets_open: bool,
     pub about_open: bool,
     pub command_palette_open: bool,
     pub command_palette_query: String,
+    pub highlight_hits: usize,
+    pub session_logs_open: bool,
+    pub session_log_query: String,
+    pub session_log_queried: String,
+    pub session_log_results: Vec<crate::storage::SessionLogEntry>,
+    pub session_log_clear_confirm: bool,
     pub editor_dialog: Option<EditorDialog>,
     pub chmod_dialog: Option<ChmodDialog>,
     pub hash_dialog: Option<HashDialog>,

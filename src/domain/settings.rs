@@ -74,6 +74,131 @@ impl TerminalColorTheme {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HighlightRule {
+    pub keyword: String,
+    pub color: [u8; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutAction {
+    NewTerminalTab,
+    NewSftpTab,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    TerminalFind,
+    QuickOpen,
+    Reconnect,
+}
+
+impl ShortcutAction {
+    pub const ALL: [Self; 8] = [
+        Self::NewTerminalTab,
+        Self::NewSftpTab,
+        Self::CloseTab,
+        Self::NextTab,
+        Self::PrevTab,
+        Self::TerminalFind,
+        Self::QuickOpen,
+        Self::Reconnect,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::NewTerminalTab => "new_terminal_tab",
+            Self::NewSftpTab => "new_sftp_tab",
+            Self::CloseTab => "close_tab",
+            Self::NextTab => "next_tab",
+            Self::PrevTab => "prev_tab",
+            Self::TerminalFind => "terminal_find",
+            Self::QuickOpen => "quick_open",
+            Self::Reconnect => "reconnect",
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::NewTerminalTab => "shortcut_new_terminal_tab",
+            Self::NewSftpTab => "shortcut_new_sftp_tab",
+            Self::CloseTab => "shortcut_close_tab",
+            Self::NextTab => "shortcut_next_tab",
+            Self::PrevTab => "shortcut_prev_tab",
+            Self::TerminalFind => "shortcut_terminal_find",
+            Self::QuickOpen => "shortcut_quick_open",
+            Self::Reconnect => "shortcut_reconnect",
+        }
+    }
+
+    pub fn default_binding(self) -> &'static str {
+        match self {
+            Self::NewTerminalTab => "Ctrl+T",
+            Self::NewSftpTab => "Ctrl+Shift+S",
+            Self::CloseTab => "Ctrl+W",
+            Self::NextTab => "Ctrl+Tab",
+            Self::PrevTab => "Ctrl+Shift+Tab",
+            Self::TerminalFind => "Ctrl+Shift+F",
+            Self::QuickOpen => "Ctrl+P",
+            Self::Reconnect => "Ctrl+Shift+R",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutBindings {
+    pub new_terminal_tab: String,
+    pub new_sftp_tab: String,
+    pub close_tab: String,
+    pub next_tab: String,
+    pub prev_tab: String,
+    pub terminal_find: String,
+    pub quick_open: String,
+    pub reconnect: String,
+}
+
+impl Default for ShortcutBindings {
+    fn default() -> Self {
+        Self {
+            new_terminal_tab: ShortcutAction::NewTerminalTab.default_binding().to_owned(),
+            new_sftp_tab: ShortcutAction::NewSftpTab.default_binding().to_owned(),
+            close_tab: ShortcutAction::CloseTab.default_binding().to_owned(),
+            next_tab: ShortcutAction::NextTab.default_binding().to_owned(),
+            prev_tab: ShortcutAction::PrevTab.default_binding().to_owned(),
+            terminal_find: ShortcutAction::TerminalFind.default_binding().to_owned(),
+            quick_open: ShortcutAction::QuickOpen.default_binding().to_owned(),
+            reconnect: ShortcutAction::Reconnect.default_binding().to_owned(),
+        }
+    }
+}
+
+impl ShortcutBindings {
+    pub fn get(&self, action: ShortcutAction) -> &str {
+        match action {
+            ShortcutAction::NewTerminalTab => &self.new_terminal_tab,
+            ShortcutAction::NewSftpTab => &self.new_sftp_tab,
+            ShortcutAction::CloseTab => &self.close_tab,
+            ShortcutAction::NextTab => &self.next_tab,
+            ShortcutAction::PrevTab => &self.prev_tab,
+            ShortcutAction::TerminalFind => &self.terminal_find,
+            ShortcutAction::QuickOpen => &self.quick_open,
+            ShortcutAction::Reconnect => &self.reconnect,
+        }
+    }
+
+    pub fn set(&mut self, action: ShortcutAction, binding: String) {
+        match action {
+            ShortcutAction::NewTerminalTab => self.new_terminal_tab = binding,
+            ShortcutAction::NewSftpTab => self.new_sftp_tab = binding,
+            ShortcutAction::CloseTab => self.close_tab = binding,
+            ShortcutAction::NextTab => self.next_tab = binding,
+            ShortcutAction::PrevTab => self.prev_tab = binding,
+            ShortcutAction::TerminalFind => self.terminal_find = binding,
+            ShortcutAction::QuickOpen => self.quick_open = binding,
+            ShortcutAction::Reconnect => self.reconnect = binding,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppSettings {
     pub theme: ThemeMode,
@@ -87,9 +212,15 @@ pub struct AppSettings {
     pub sidebar_collapsed: bool,
     pub console_collapsed: bool,
     pub auto_scroll: bool,
+    pub session_logging: bool,
+    pub auto_reconnect: bool,
+    pub highlight_rules: Vec<HighlightRule>,
     pub split_ratio: f32,
     pub taskbar_progress: bool,
     pub taskbar_attention: bool,
+    pub copy_on_select: bool,
+    pub middle_click_paste: bool,
+    pub shortcuts: ShortcutBindings,
 }
 
 impl Default for AppSettings {
@@ -106,9 +237,15 @@ impl Default for AppSettings {
             sidebar_collapsed: false,
             console_collapsed: false,
             auto_scroll: true,
+            session_logging: false,
+            auto_reconnect: true,
+            highlight_rules: Vec::new(),
             split_ratio: 0.5,
             taskbar_progress: true,
             taskbar_attention: true,
+            copy_on_select: false,
+            middle_click_paste: true,
+            shortcuts: ShortcutBindings::default(),
         }
     }
 }

@@ -1,8 +1,10 @@
+use std::time::{Duration, Instant};
+
 use eframe::egui::{self, ViewportCommand};
 
 use crate::domain::{
-    find_host_mut, ConnectionBackend, HostStatus, LogLevel, TabKind, TransferDestination,
-    TransferStatus,
+    find_host, find_host_mut, ConnectionBackend, HostStatus, LogLevel, TabKind,
+    TransferDestination, TransferStatus,
 };
 use crate::ssh::SshEvent;
 
@@ -52,11 +54,21 @@ impl ShellCoreApp {
                     }
                 }
                 SshEvent::Connected {
+                    tab_id,
                     host_id,
                     latency_ms,
                     ..
                 } => {
                     self.connected_hosts.insert(host_id);
+                    if self
+                        .workspace
+                        .find_tab(tab_id)
+                        .is_some_and(|tab| tab.kind == TabKind::Terminal)
+                    {
+                        self.pending_reconnects.remove(&host_id);
+                        self.reconnect_attempts.remove(&host_id);
+                        self.manual_disconnects.remove(&host_id);
+                    }
                     let host_info = self
                         .hosts
                         .iter()
@@ -71,6 +83,20 @@ impl ShellCoreApp {
                         host.status = HostStatus::Online;
                         host.latency_ms = Some(latency_ms);
                     }
+                    let startup_command = find_host(&self.hosts, host_id)
+                        .map(|host| host.startup_command.clone())
+                        .unwrap_or_default();
+                    if !startup_command.trim().is_empty()
+                        && self
+                            .workspace
+                            .find_tab(tab_id)
+                            .is_some_and(|tab| tab.kind == TabKind::Terminal)
+                    {
+                        self.pending_startup_commands.insert(
+                            tab_id,
+                            (Instant::now() + Duration::from_millis(800), startup_command),
+                        );
+                    }
                     let message = match host_info.map(|(_, backend)| backend) {
                         Some(ConnectionBackend::LocalWsl) => {
                             format!("WSL shell started: {address} in {latency_ms} ms.")
@@ -84,6 +110,7 @@ impl ShellCoreApp {
                     host_id,
                     message,
                 } => {
+                    let was_reconnecting = self.reconnect_attempts.contains_key(&host_id);
                     self.ssh.forget_session(tab_id);
                     if let Some((tab, left)) = self.workspace.find_tab_for_sftp_session_mut(tab_id)
                     {
@@ -123,6 +150,14 @@ impl ShellCoreApp {
                         }
                     }
                     self.toast(format!("SSH connection failed: {message}"));
+                    if was_reconnecting
+                        && self
+                            .workspace
+                            .find_tab(tab_id)
+                            .is_some_and(|tab| tab.kind == TabKind::Terminal)
+                    {
+                        self.schedule_reconnect(host_id);
+                    }
                 }
                 SshEvent::OsDetected { host_id, os } => {
                     if let Some(host) = find_host_mut(&mut self.hosts, host_id) {
@@ -137,7 +172,10 @@ impl ShellCoreApp {
                     if let Some(tab) = self.workspace.find_tab_mut(tab_id) {
                         if tab.kind == TabKind::Terminal {
                             tab.terminal.process(&data);
-                            tab.scroll_to_bottom = true;
+                            if self.settings.session_logging {
+                                self.session_log.data(tab_id, &data);
+                            }
+                            tab.scroll_to_bottom = !tab.terminal_search.open;
                             if requests_cursor_position(&data) {
                                 let (row, col) = tab
                                     .terminal
@@ -159,6 +197,7 @@ impl ShellCoreApp {
                 } => {
                     let session_was_active = self.ssh.has_session(tab_id);
                     self.ssh.forget_session(tab_id);
+                    self.tunnels.retain(|tunnel| tunnel.tab_id != tab_id);
                     if session_was_active {
                         if let Some(tab) = self.workspace.find_tab_mut(tab_id) {
                             tab.terminal
@@ -181,6 +220,19 @@ impl ShellCoreApp {
                             host.latency_ms = None;
                         }
                     }
+                    let clean_exit = message.contains("exited with status")
+                        || message.contains("terminated by signal");
+                    let is_ssh = find_host(&self.hosts, host_id)
+                        .is_some_and(|host| host.backend == ConnectionBackend::Ssh);
+                    let reconnecting = self.reconnect_attempts.contains_key(&host_id)
+                        || self.pending_reconnects.contains_key(&host_id);
+                    let tab_exists = self
+                        .workspace
+                        .find_tab(tab_id)
+                        .is_some_and(|tab| tab.kind == TabKind::Terminal);
+                    if session_was_active && is_ssh && !clean_exit && !reconnecting && tab_exists {
+                        self.schedule_reconnect(host_id);
+                    }
                 }
                 SshEvent::SftpHome { tab_id, path } => {
                     if let Some((tab, left)) = self.workspace.find_tab_for_sftp_session_mut(tab_id)
@@ -195,6 +247,7 @@ impl ShellCoreApp {
                             tab.remote_path_input = path.clone();
                             tab.remote_request_path = path;
                             tab.remote_loading = true;
+                            tab.followed_cwd.clear();
                         }
                     }
                 }
@@ -415,6 +468,33 @@ impl ShellCoreApp {
                     } else {
                         self.log(LogLevel::Error, message);
                     }
+                }
+                SshEvent::TunnelStarted { tunnel_id, local } => {
+                    if let Some(tunnel) = self
+                        .tunnels
+                        .iter_mut()
+                        .find(|tunnel| tunnel.id == tunnel_id)
+                    {
+                        tunnel.state = crate::domain::TunnelState::Online;
+                        tunnel.local = local.clone();
+                    }
+                    self.log(LogLevel::Success, format!("Tunnel listening on {local}."));
+                    self.toast(format!("{}: {local}", self.t("tunnel_started")));
+                }
+                SshEvent::TunnelFailed { tunnel_id, message } => {
+                    if let Some(tunnel) = self
+                        .tunnels
+                        .iter_mut()
+                        .find(|tunnel| tunnel.id == tunnel_id)
+                    {
+                        tunnel.state = crate::domain::TunnelState::Error;
+                    }
+                    self.log(LogLevel::Error, format!("Tunnel failed: {message}"));
+                    self.toast(format!("{}: {message}", self.t("tunnel_failed")));
+                }
+                SshEvent::TunnelStopped { tunnel_id } => {
+                    self.tunnels.retain(|tunnel| tunnel.id != tunnel_id);
+                    self.log(LogLevel::Info, format!("Tunnel #{tunnel_id} stopped."));
                 }
                 SshEvent::Notice { level, message, .. } => self.log(level, message),
             }

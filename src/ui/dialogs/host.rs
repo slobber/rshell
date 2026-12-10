@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::text_input::TextInput;
 
 pub(super) fn host_window(
     app: &mut ShellCoreApp,
@@ -14,6 +15,21 @@ pub(super) fn host_window(
     let mut close_requested = false;
     let mut folders = Vec::new();
     flatten_folders(&app.hosts, "", &mut folders);
+    let mut jump_candidates = Vec::new();
+    if draft.backend == ConnectionBackend::Ssh {
+        let mut hosts = Vec::new();
+        crate::domain::flatten_hosts(&app.hosts, "", &mut hosts);
+        for (id, label) in hosts {
+            if Some(id) == draft.editing_id {
+                continue;
+            }
+            if let Some(host) = crate::domain::find_host(&app.hosts, id) {
+                if host.backend == ConnectionBackend::Ssh && host.jump_host_id.is_none() {
+                    jump_candidates.push((id, format!("{label} · {}", host.address())));
+                }
+            }
+        }
+    }
     if draft.auth == crate::domain::AuthKind::Key
         && draft.key_source == crate::domain::KeySource::Managed
         && !app
@@ -40,6 +56,41 @@ pub(super) fn host_window(
         palette,
         |ui| {
             field(ui, palette, lang, tr(lang, "name_label"), &mut draft.name);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, "host_color"))
+                        .size(13.0)
+                        .color(palette.muted),
+                );
+                let mut color = draft.color.unwrap_or([137, 180, 250]);
+                if ui.color_edit_button_srgb(&mut color).changed() {
+                    draft.color = Some(color);
+                }
+                if draft.color.is_some()
+                    && secondary_button(ui, palette, tr(lang, "clear")).clicked()
+                {
+                    draft.color = None;
+                }
+            });
+            ui.label(
+                RichText::new(tr(lang, "note"))
+                    .size(13.0)
+                    .color(palette.muted),
+            );
+            TextInput::multiline(&mut draft.note)
+                .desired_size([ui.available_width(), 72.0])
+                .hint_text(tr(lang, "note_hint"))
+                .show(ui, palette, lang);
+            ui.label(
+                RichText::new(tr(lang, "startup_command"))
+                    .size(13.0)
+                    .color(palette.muted),
+            );
+            TextInput::multiline(&mut draft.startup_command)
+                .desired_size([ui.available_width(), 84.0])
+                .hint_text(tr(lang, "startup_command_hint"))
+                .show(ui, palette, lang);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     let previous_backend = draft.backend;
@@ -456,6 +507,38 @@ pub(super) fn host_window(
                         );
                     });
                 });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr(lang, "jump_host"))
+                        .size(13.0)
+                        .color(palette.muted),
+                );
+                let jump_label = draft
+                    .jump_host_id
+                    .and_then(|id| {
+                        jump_candidates
+                            .iter()
+                            .find(|(candidate_id, _)| *candidate_id == id)
+                            .map(|(_, label)| label.clone())
+                    })
+                    .unwrap_or_else(|| tr(lang, "jump_none").to_owned());
+                ComboBox::from_id_salt("host_jump_host")
+                    .icon(combo_icon)
+                    .selected_text(jump_label)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.jump_host_id, None, tr(lang, "jump_none"));
+                        for (id, label) in &jump_candidates {
+                            ui.selectable_value(&mut draft.jump_host_id, Some(*id), label);
+                        }
+                    });
+                if draft.jump_host_id.is_some() {
+                    ui.label(
+                        RichText::new(tr(lang, "jump_host_hint"))
+                            .size(12.0)
+                            .color(palette.muted),
+                    );
+                }
             }
             ui.add_space(4.0);
             if !editing {

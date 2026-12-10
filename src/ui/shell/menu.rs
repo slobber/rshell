@@ -9,14 +9,48 @@ pub fn menus(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
             if menu_item(ui, palette, app.t("quick_connect"), "") {
                 app.open_quick_connect();
             }
+            ui.menu_button(RichText::new(app.t("import_sessions")).size(13.0), |ui| {
+                if menu_item(ui, palette, app.t("import_ssh_config"), "") {
+                    app.import_ssh_config();
+                }
+                if menu_item(ui, palette, app.t("import_xshell"), "") {
+                    if let Some(paths) = rfd::FileDialog::new()
+                        .add_filter("Xshell sessions", &["xsh"])
+                        .pick_files()
+                    {
+                        app.import_xshell_files(paths);
+                    }
+                }
+            });
             ui.separator();
-            if menu_item(ui, palette, app.t("new_terminal"), "Ctrl+T") {
+            if menu_item(
+                ui,
+                palette,
+                app.t("new_terminal"),
+                app.settings
+                    .shortcuts
+                    .get(crate::domain::ShortcutAction::NewTerminalTab),
+            ) {
                 app.new_terminal_tab();
             }
-            if menu_item(ui, palette, app.t("new_sftp"), "Ctrl+Shift+S") {
+            if menu_item(
+                ui,
+                palette,
+                app.t("new_sftp"),
+                app.settings
+                    .shortcuts
+                    .get(crate::domain::ShortcutAction::NewSftpTab),
+            ) {
                 app.new_sftp_tab();
             }
-            if menu_item(ui, palette, app.t("close_tab"), "Ctrl+W") {
+            if menu_item(
+                ui,
+                palette,
+                app.t("close_tab"),
+                app.settings
+                    .shortcuts
+                    .get(crate::domain::ShortcutAction::CloseTab),
+            ) {
                 app.close_focused_tab();
             }
             ui.separator();
@@ -25,7 +59,14 @@ pub fn menus(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                     app.disconnect_host(host.id);
                 }
             }
-            if menu_item(ui, palette, app.t("reconnect"), "") {
+            if menu_item(
+                ui,
+                palette,
+                app.t("reconnect"),
+                app.settings
+                    .shortcuts
+                    .get(crate::domain::ShortcutAction::Reconnect),
+            ) {
                 app.reconnect_active();
             }
             ui.separator();
@@ -113,7 +154,14 @@ pub fn menus(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
             }
         });
         ui.menu_button(RichText::new(app.t("tools")).size(13.0), |ui| {
-            if menu_item(ui, palette, app.t("command_palette"), "Ctrl+Shift+P") {
+            if menu_item(
+                ui,
+                palette,
+                app.t("command_palette"),
+                app.settings
+                    .shortcuts
+                    .get(crate::domain::ShortcutAction::QuickOpen),
+            ) {
                 app.command_palette_open = true;
             }
             if menu_item(ui, palette, app.t("keyring"), "") {
@@ -121,6 +169,9 @@ pub fn menus(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
             }
             if menu_item(ui, palette, app.t("snippets"), "") {
                 app.snippets_open = true;
+            }
+            if menu_item(ui, palette, app.t("session_logs"), "") {
+                app.open_session_logs();
             }
             if menu_item(ui, palette, app.t("tunnels"), "") {
                 app.console_tab = ConsoleTab::Tunnels;

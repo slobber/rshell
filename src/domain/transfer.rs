@@ -87,14 +87,18 @@ impl TransferTask {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TunnelState {
+    Connecting,
     Online,
     Reconnecting,
+    Error,
     Stopped,
 }
 
 #[derive(Clone, Debug)]
 pub struct Tunnel {
     pub id: u64,
+    pub tab_id: u64,
+    pub host_id: u64,
     pub name: String,
     pub kind: String,
     pub local: String,

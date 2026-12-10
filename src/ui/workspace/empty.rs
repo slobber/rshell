@@ -1,8 +1,23 @@
 use super::*;
 pub(super) fn empty_pane(app: &mut ShellCoreApp, ui: &mut Ui, pane: &mut Pane, palette: Palette) {
     let has_hosts = app.has_hosts();
-    let content_height = if has_hosts { 260.0 } else { 308.0 };
-    let top = ((ui.available_height() - content_height) * 0.5).max(20.0);
+    let recents = if has_hosts {
+        app.recent_host_previews(5)
+    } else {
+        Vec::new()
+    };
+    let recents_height = if recents.is_empty() {
+        0.0
+    } else {
+        22.0 + recents.len() as f32 * 34.0
+    };
+    let content_height = if has_hosts {
+        260.0 + recents_height
+    } else {
+        308.0
+    };
+    let top = ((ui.available_height() - content_height) * 0.45).max(16.0);
+    let mut open_host = None;
     let watermark_text = Color32::from_rgba_unmultiplied(
         palette.muted.r(),
         palette.muted.g(),
@@ -37,9 +52,76 @@ pub(super) fn empty_pane(app: &mut ShellCoreApp, ui: &mut Ui, pane: &mut Pane, p
             {
                 app.open_new_session();
             }
+        } else if recents.is_empty() {
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new(app.t("open_host_hint"))
+                    .size(13.0)
+                    .color(palette.muted),
+            );
+        } else {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(app.t("recent_sessions"))
+                    .size(12.0)
+                    .monospace()
+                    .color(palette.muted),
+            );
+            ui.add_space(4.0);
+            for host in &recents {
+                let row_width = ui.available_width().clamp(220.0, 360.0);
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(row_width, 30.0), Sense::click());
+                if response.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(4), palette.hover);
+                }
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + 16.0, rect.center().y),
+                    Vec2::splat(16.0),
+                );
+                crate::icons::paint(
+                    ui,
+                    crate::ui::components::host_icon(host),
+                    icon_rect,
+                    host.color
+                        .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                        .unwrap_or(palette.text_soft),
+                );
+                ui.painter()
+                    .with_clip_rect(Rect::from_min_max(
+                        egui::pos2(rect.left() + 30.0, rect.top()),
+                        egui::pos2(rect.right() - 150.0, rect.bottom()),
+                    ))
+                    .text(
+                        egui::pos2(rect.left() + 30.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &host.name,
+                        FontId::proportional(13.0),
+                        palette.text,
+                    );
+                ui.painter()
+                    .with_clip_rect(Rect::from_min_max(
+                        egui::pos2(rect.right() - 150.0, rect.top()),
+                        egui::pos2(rect.right() - 8.0, rect.bottom()),
+                    ))
+                    .text(
+                        egui::pos2(rect.right() - 8.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        host.address(),
+                        FontId::monospace(11.0),
+                        palette.muted,
+                    );
+                if response.clicked() {
+                    open_host = Some(host.id);
+                }
+            }
         }
         pane.active = 0;
     });
+    if let Some(host_id) = open_host {
+        app.open_or_focus_host(host_id);
+    }
 }
 
 pub(super) fn drop_zone(rect: Rect, pointer: egui::Pos2) -> DropZone {

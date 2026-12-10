@@ -36,6 +36,7 @@ impl ShellCoreApp {
         let Some(host) = find_host(&self.hosts, host_id).cloned() else {
             return;
         };
+        self.note_recent_host(host_id);
         let kind = match host.backend {
             ConnectionBackend::Rdp => TabKind::Rdp,
             ConnectionBackend::Ssh | ConnectionBackend::LocalWsl => TabKind::Terminal,
@@ -126,6 +127,8 @@ impl ShellCoreApp {
         self.rdp.close_tab(tab_id);
         self.rdp_compat_retried.remove(&tab_id);
         self.ssh.close_tab(tab_id);
+        self.session_log.stop(tab_id);
+        self.pending_startup_commands.remove(&tab_id);
         if self
             .command_history
             .as_ref()
@@ -144,6 +147,15 @@ impl ShellCoreApp {
                 self.ssh.close_tab(source_session_id);
             }
             self.log(LogLevel::Info, format!("Closed tab: {}", tab.title));
+            let host_id = tab.host_id;
+            let has_terminal = self.host_tab_ids(host_id).into_iter().any(|other_id| {
+                self.workspace
+                    .find_tab(other_id)
+                    .is_some_and(|other| other.kind == TabKind::Terminal)
+            });
+            if !has_terminal {
+                self.cancel_reconnect(host_id);
+            }
         }
     }
 
@@ -220,7 +232,7 @@ impl ShellCoreApp {
         if len == 0 {
             return;
         }
-        let next = (pane.active as isize + delta).rem_euclid(len as isize) as usize;
+        let next = cycled_index(pane.active, len, delta);
         self.activate_focused_tab(next);
     }
 
@@ -228,6 +240,8 @@ impl ShellCoreApp {
         if find_host(&self.hosts, host_id).is_none() {
             return;
         }
+        self.cancel_reconnect(host_id);
+        self.manual_disconnects.remove(&host_id);
         self.active_host_id = Some(host_id);
         if find_host(&self.hosts, host_id)
             .is_some_and(|host| host.backend == ConnectionBackend::Rdp)
@@ -256,6 +270,8 @@ impl ShellCoreApp {
         tab.local_selected.clear();
         tab.local_anchor = None;
         tab.left_request_path.clear();
+        tab.local_rename = None;
+        tab.local_rename_pending = None;
 
         let Some(host_id) = source_host_id else {
             tab.local_cwd = crate::local_fs::display_path(&crate::local_fs::home_dir());
@@ -283,6 +299,14 @@ impl ShellCoreApp {
                 return;
             }
         };
+        let jump = match self.resolve_ssh_jump(&host) {
+            Ok(jump) => jump,
+            Err(error) => {
+                tab.local_error = Some(error.clone());
+                self.log(LogLevel::Error, error);
+                return;
+            }
+        };
 
         let session_id = self.allocate_aux_session_id();
         tab.left_host_id = Some(host.id);
@@ -295,7 +319,7 @@ impl ShellCoreApp {
             LogLevel::Info,
             format!("Opening SFTP source connection to {}...", host.address()),
         );
-        if let Err(error) = self.ssh.open_sftp(session_id, host.clone(), auth) {
+        if let Err(error) = self.ssh.open_sftp(session_id, host.clone(), auth, jump) {
             tab.left_host_id = None;
             tab.left_session_id = None;
             tab.left_loading = false;
@@ -323,12 +347,23 @@ impl ShellCoreApp {
                 return;
             }
         };
+        let jump = match self.resolve_ssh_jump(&host) {
+            Ok(jump) => jump,
+            Err(error) => {
+                tab.remote_error = Some(error.clone());
+                self.log(LogLevel::Error, error);
+                return;
+            }
+        };
         self.ssh.close_tab(tab.id);
         tab.host_id = host.id;
         tab.title = host.name.clone();
         tab.remote_cwd = "~".to_owned();
         tab.remote_path_input = "~".to_owned();
         tab.remote_request_path = "~".to_owned();
+        tab.followed_cwd.clear();
+        tab.remote_rename = None;
+        tab.remote_rename_pending = None;
         tab.remote_entries.clear();
         tab.remote_selected.clear();
         tab.remote_anchor = None;
@@ -342,7 +377,7 @@ impl ShellCoreApp {
                 host.address()
             ),
         );
-        if let Err(error) = self.ssh.open_sftp(tab.id, host.clone(), auth) {
+        if let Err(error) = self.ssh.open_sftp(tab.id, host.clone(), auth, jump) {
             tab.remote_loading = false;
             tab.remote_error = Some(error.clone());
             self.log(LogLevel::Error, error);
@@ -369,6 +404,97 @@ impl ShellCoreApp {
         self.new_sftp_tab();
     }
 
+    pub(crate) fn note_recent_host(&mut self, host_id: u64) {
+        self.recent_hosts.retain(|id| *id != host_id);
+        self.recent_hosts.insert(0, host_id);
+        self.recent_hosts.truncate(20);
+        if let Some(storage) = &mut self.storage {
+            let _ = storage.record_recent_host(host_id);
+        }
+    }
+
+    fn terminal_cwd_for_host(&self, host_id: u64) -> Option<String> {
+        if let Some(tab) = self.workspace.active_tab() {
+            if tab.kind == TabKind::Terminal
+                && tab.host_id == host_id
+                && is_followable_cwd(&tab.cwd)
+            {
+                return Some(tab.cwd.clone());
+            }
+        }
+        self.workspace
+            .all_tabs()
+            .into_iter()
+            .filter(|tab| {
+                tab.kind == TabKind::Terminal
+                    && tab.host_id == host_id
+                    && is_followable_cwd(&tab.cwd)
+            })
+            .max_by_key(|tab| tab.id)
+            .map(|tab| tab.cwd.clone())
+    }
+
+    pub(crate) fn process_sftp_follow(&mut self) {
+        let tabs = self
+            .workspace
+            .all_tabs()
+            .into_iter()
+            .filter(|tab| tab.kind == TabKind::Sftp && tab.follow_terminal && !tab.remote_loading)
+            .map(|tab| {
+                (
+                    tab.id,
+                    tab.host_id,
+                    tab.followed_cwd.clone(),
+                    tab.remote_cwd.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (tab_id, host_id, followed, remote_cwd) in tabs {
+            let Some(cwd) = self.terminal_cwd_for_host(host_id) else {
+                continue;
+            };
+            if cwd == followed {
+                continue;
+            }
+            if let Some(tab) = self.workspace.find_tab_mut(tab_id) {
+                tab.followed_cwd = cwd.clone();
+            }
+            let request_path = if cwd == "~" { String::new() } else { cwd };
+            if request_path == remote_cwd {
+                continue;
+            }
+            self.request_remote_directory(tab_id, request_path);
+        }
+    }
+
+    fn request_remote_directory(&mut self, tab_id: u64, path: String) {
+        {
+            let Some(tab) = self.workspace.find_tab_mut(tab_id) else {
+                return;
+            };
+            if tab.kind != TabKind::Sftp {
+                return;
+            }
+            tab.remote_cwd = path;
+            tab.remote_loading = true;
+            tab.remote_error = None;
+            tab.remote_request_path = tab.remote_cwd.clone();
+            tab.remote_selected.clear();
+            tab.remote_anchor = None;
+        }
+        let request_path = self
+            .workspace
+            .find_tab(tab_id)
+            .map(|tab| tab.remote_cwd.clone())
+            .unwrap_or_default();
+        if !self.ssh.list_remote(tab_id, request_path) {
+            if let Some(tab) = self.workspace.find_tab_mut(tab_id) {
+                tab.remote_loading = false;
+                tab.remote_error = Some("SFTP channel is not available".to_owned());
+            }
+        }
+    }
+
     pub(super) fn host_tab_ids(&self, host_id: u64) -> Vec<u64> {
         fn visit(node: &crate::domain::SplitNode, host_id: u64, output: &mut Vec<u64>) {
             match node {
@@ -390,6 +516,15 @@ impl ShellCoreApp {
         visit(&self.workspace.root, host_id, &mut output);
         output
     }
+}
+
+fn is_followable_cwd(cwd: &str) -> bool {
+    cwd == "~" || cwd.starts_with('/')
+}
+
+fn cycled_index(active: usize, len: usize, delta: isize) -> usize {
+    debug_assert!(len > 0);
+    (active as isize + delta).rem_euclid(len as isize) as usize
 }
 
 fn latest_host_tab(workspace: &Workspace, host_id: u64, kind: TabKind) -> Option<u64> {
@@ -438,7 +573,11 @@ mod tests {
             key_id: None,
             secret: "password".to_owned(),
             gateway: "direct".to_owned(),
+            jump_host_id: None,
             environment: "TEST".to_owned(),
+            note: String::new(),
+            startup_command: String::new(),
+            color: None,
             keep_alive: 30,
             backend,
             os: if backend == ConnectionBackend::Rdp {
@@ -452,6 +591,22 @@ mod tests {
             rdp_mode: Default::default(),
             credentials_unavailable: false,
         }
+    }
+
+    #[test]
+    fn sftp_follow_accepts_only_absolute_or_home_paths() {
+        assert!(is_followable_cwd("~"));
+        assert!(is_followable_cwd("/var/log"));
+        assert!(!is_followable_cwd("relative/path"));
+        assert!(!is_followable_cwd(""));
+    }
+
+    #[test]
+    fn tab_cycle_wraps_in_both_directions() {
+        assert_eq!(cycled_index(0, 3, -1), 2);
+        assert_eq!(cycled_index(2, 3, 1), 0);
+        assert_eq!(cycled_index(0, 1, 1), 0);
+        assert_eq!(cycled_index(1, 4, 2), 3);
     }
 
     #[test]

@@ -18,6 +18,7 @@ enum PaletteAction {
     Tunnels,
     Lock,
     OpenHost(u64),
+    SessionLogs,
 }
 
 pub(super) fn command_palette(
@@ -89,6 +90,11 @@ pub(super) fn command_palette(
             tr(lang, "port_tunnels"),
             tr(lang, "cmd_tunnels_desc"),
             PaletteAction::Tunnels,
+        ),
+        (
+            tr(lang, "session_logs"),
+            tr(lang, "session_log_search_hint"),
+            PaletteAction::SessionLogs,
         ),
         (
             tr(lang, "lock_shell"),
@@ -206,6 +212,7 @@ pub(super) fn command_palette(
             }
             PaletteAction::Lock => app.lock_now(),
             PaletteAction::OpenHost(host_id) => app.open_or_focus_host(host_id),
+            PaletteAction::SessionLogs => app.open_session_logs(),
         }
     }
 }

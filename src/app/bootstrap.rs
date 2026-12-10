@@ -53,6 +53,8 @@ impl ShellCoreApp {
         install_theme(&cc.egui_ctx, settings.theme);
         apply_ui_font_size(&cc.egui_ctx, settings.ui_font_size);
 
+        let session_log_directory = config.root_dir.join("logs");
+        let session_log_database = config.database_path.clone();
         let mut app = Self {
             config,
             storage: None,
@@ -68,11 +70,16 @@ impl ShellCoreApp {
             fonts,
             runtime_theme: ThemeMode::Dark,
             hosts: Vec::new(),
+            recent_hosts: Vec::new(),
             active_host_id: None,
             active_tree_item: None,
             tree_rename: None,
             connected_hosts: HashSet::new(),
             rdp_compat_retried: HashSet::new(),
+            pending_reconnects: Default::default(),
+            pending_startup_commands: Default::default(),
+            reconnect_attempts: Default::default(),
+            manual_disconnects: HashSet::new(),
             workspace: Workspace::new(),
             next_tab_id: 1,
             next_aux_session_id: 1_000_000,
@@ -84,9 +91,19 @@ impl ShellCoreApp {
             log_selection: None,
             transfers: Vec::new(),
             tunnels: Vec::new(),
+            tunnel_mode: crate::ssh::TunnelMode::Local,
+            next_tunnel_id: 1,
+            tunnel_bind_address: "127.0.0.1".to_owned(),
+            tunnel_bind_port: "8080".to_owned(),
+            tunnel_target_host: "127.0.0.1".to_owned(),
+            tunnel_target_port: "80".to_owned(),
             next_transfer_id: 1,
             ssh: SshManager::new(known_hosts),
             rdp: RdpManager::new(),
+            session_log: crate::session_log::SessionLogger::new(
+                session_log_directory,
+                session_log_database,
+            ),
             broadcast: false,
             toast: None,
             last_tick: Instant::now(),
@@ -105,11 +122,18 @@ impl ShellCoreApp {
             command_history: None,
             pending_command_history: Vec::new(),
             settings_open: false,
+            shortcut_capture: None,
             keyring_open: false,
             snippets_open: false,
             about_open: false,
             command_palette_open: false,
             command_palette_query: String::new(),
+            highlight_hits: 0,
+            session_logs_open: false,
+            session_log_query: String::new(),
+            session_log_queried: String::new(),
+            session_log_results: Vec::new(),
+            session_log_clear_confirm: false,
             editor_dialog: None,
             chmod_dialog: None,
             hash_dialog: None,
@@ -160,6 +184,9 @@ impl ShellCoreApp {
                 Err(error) => app.storage_error = Some(error),
             }
             app.storage = Some(storage);
+            if let Some(storage) = &app.storage {
+                app.recent_hosts = storage.load_recent_hosts().unwrap_or_default();
+            }
         }
 
         app.runtime_theme = app.settings.theme;

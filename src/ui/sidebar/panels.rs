@@ -29,9 +29,9 @@ pub(super) fn draw_tunnels(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette
                     status_dot(
                         ui,
                         match tunnel.state {
+                            TunnelState::Connecting | TunnelState::Reconnecting => palette.amber,
                             TunnelState::Online => palette.green,
-                            TunnelState::Reconnecting => palette.amber,
-                            TunnelState::Stopped => palette.red,
+                            TunnelState::Error | TunnelState::Stopped => palette.red,
                         },
                         3.0,
                     );
@@ -240,6 +240,10 @@ pub(super) fn properties(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) 
                                     );
                                 }
                             }
+                            if !host.note.trim().is_empty() {
+                                let preview = host.note.lines().next().unwrap_or("").trim();
+                                property_row(ui, palette, app.t("note"), preview);
+                            }
                         }
                     });
             });
@@ -257,11 +261,14 @@ pub(super) fn properties_height(app: &ShellCoreApp) -> f32 {
     let Some(host) = app.active_host() else {
         return 0.0;
     };
-    let rows = match host.backend {
+    let mut rows = match host.backend {
         crate::domain::ConnectionBackend::LocalWsl => 4,
         crate::domain::ConnectionBackend::Rdp => 6,
         crate::domain::ConnectionBackend::Ssh => 6,
     };
+    if !host.note.trim().is_empty() {
+        rows += 1;
+    }
     let notice =
         if host.backend == crate::domain::ConnectionBackend::Ssh && host.credentials_unavailable {
             ROW_HEIGHT

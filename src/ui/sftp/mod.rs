@@ -3,7 +3,7 @@ use eframe::egui::{
 };
 
 use crate::app::{SftpFileDialog, SftpFileOperation, ShellCoreApp};
-use crate::domain::{find_host, FileEntry, SessionTab, TransferDirection};
+use crate::domain::{find_host, FileEntry, SessionTab, TransferDestination, TransferDirection};
 use crate::icons::Icon;
 use crate::theme::Palette;
 use crate::ui::components::icon_button;
@@ -57,32 +57,40 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
             let mut remote_action = browser::BrowserAction::default();
             let mut upload = false;
             let mut download = false;
+            let mut left_rect = Rect::NOTHING;
+            let mut right_rect = Rect::NOTHING;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(pane_width, body_height),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        local_action = browser::browser_pane(
-                            ui,
-                            app,
-                            SftpPaneSide::Left,
-                            &tab.local_cwd,
-                            &mut tab.local_path_input,
-                            &tab.local_entries,
-                            &mut tab.local_selected,
-                            &mut tab.local_anchor,
-                            &mut tab.local_columns,
-                            left_remote,
-                            left_host.as_ref(),
-                            Some(&connected_hosts),
-                            true,
-                            tab.left_loading,
-                            tab.local_error.as_deref(),
-                            palette,
-                        );
-                    },
-                );
+                left_rect = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(pane_width, body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            local_action = browser::browser_pane(
+                                ui,
+                                app,
+                                SftpPaneSide::Left,
+                                &tab.local_cwd,
+                                &mut tab.local_path_input,
+                                &mut tab.local_path_suggestions,
+                                &mut tab.local_rename,
+                                &mut tab.local_rename_pending,
+                                &tab.local_entries,
+                                &mut tab.local_selected,
+                                &mut tab.local_anchor,
+                                &mut tab.local_columns,
+                                left_remote,
+                                left_host.as_ref(),
+                                Some(&connected_hosts),
+                                true,
+                                tab.left_loading,
+                                tab.local_error.as_deref(),
+                                palette,
+                            );
+                        },
+                    )
+                    .response
+                    .rect;
                 ui.allocate_ui_with_layout(
                     Vec2::new(center_width, body_height),
                     Layout::top_down(Align::Center),
@@ -141,38 +149,104 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                         {
                             tab.sync_browse = !tab.sync_browse;
                         }
-                    },
-                );
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), body_height),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        remote_action = browser::browser_pane(
+                        ui.add_space(8.0);
+                        if icon_button(
                             ui,
-                            app,
-                            SftpPaneSide::Right,
-                            &tab.remote_cwd,
-                            &mut tab.remote_path_input,
-                            &tab.remote_entries,
-                            &mut tab.remote_selected,
-                            &mut tab.remote_anchor,
-                            &mut tab.remote_columns,
-                            true,
-                            Some(&host),
-                            Some(&right_choices),
-                            false,
-                            tab.remote_loading,
-                            tab.remote_error.as_deref(),
                             palette,
-                        );
+                            Icon::Terminal,
+                            16.0,
+                            app.t("follow_terminal"),
+                            tab.follow_terminal,
+                        )
+                        .clicked()
+                        {
+                            tab.follow_terminal = !tab.follow_terminal;
+                            if tab.follow_terminal {
+                                tab.followed_cwd.clear();
+                            }
+                        }
                     },
                 );
+                right_rect = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            remote_action = browser::browser_pane(
+                                ui,
+                                app,
+                                SftpPaneSide::Right,
+                                &tab.remote_cwd,
+                                &mut tab.remote_path_input,
+                                &mut tab.remote_path_suggestions,
+                                &mut tab.remote_rename,
+                                &mut tab.remote_rename_pending,
+                                &tab.remote_entries,
+                                &mut tab.remote_selected,
+                                &mut tab.remote_anchor,
+                                &mut tab.remote_columns,
+                                true,
+                                Some(&host),
+                                Some(&right_choices),
+                                false,
+                                tab.remote_loading,
+                                tab.remote_error.as_deref(),
+                                palette,
+                            );
+                        },
+                    )
+                    .response
+                    .rect;
             });
 
+            let hovered_external = ui.ctx().input(|input| !input.raw.hovered_files.is_empty());
+            let dropped_external = ui.ctx().input(|input| input.raw.dropped_files.clone());
+            let drop_target = ui.ctx().pointer_latest_pos().and_then(|pointer| {
+                if right_rect.contains(pointer) {
+                    Some((
+                        tab.id,
+                        tab.remote_cwd.clone(),
+                        TransferDestination::RightRemote,
+                        right_rect,
+                    ))
+                } else if left_rect.contains(pointer) && left_remote {
+                    tab.left_session_id.map(|session_id| {
+                        (
+                            session_id,
+                            tab.local_cwd.clone(),
+                            TransferDestination::LeftRemote,
+                            left_rect,
+                        )
+                    })
+                } else {
+                    None
+                }
+            });
+            if hovered_external {
+                if let Some((_, _, _, rect)) = &drop_target {
+                    paint_drop_overlay(ui, *rect, app, palette);
+                }
+            }
+            if !dropped_external.is_empty() {
+                if let Some((session_id, directory, destination, _)) = drop_target {
+                    let paths = dropped_external
+                        .iter()
+                        .map(|file| file.path().to_path_buf())
+                        .collect::<Vec<_>>();
+                    app.queue_upload_paths(tab, session_id, &directory, destination, &paths);
+                }
+            }
+
             if let Some(source) = local_action.source_change {
+                tab.local_path_suggestions.clear();
+                tab.local_rename = None;
+                tab.local_rename_pending = None;
                 app.set_sftp_left_source(tab, source);
             } else {
                 if local_action.go_up {
+                    tab.local_path_suggestions.clear();
+                    tab.local_rename = None;
+                    tab.local_rename_pending = None;
                     if left_remote {
                         tab.local_cwd = browser::parent_path(&tab.local_cwd, true);
                         tab.local_selected.clear();
@@ -186,6 +260,9 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                     }
                 }
                 if let Some(path) = local_action.navigate {
+                    tab.local_path_suggestions.clear();
+                    tab.local_rename = None;
+                    tab.local_rename_pending = None;
                     tab.local_cwd = path;
                     tab.local_selected.clear();
                     tab.local_anchor = None;
@@ -196,6 +273,9 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                     }
                 }
                 if let Some(dir) = local_action.open_dir {
+                    tab.local_path_suggestions.clear();
+                    tab.local_rename = None;
+                    tab.local_rename_pending = None;
                     tab.local_cwd = if left_remote {
                         browser::join_path(&tab.local_cwd, &dir)
                     } else {
@@ -207,6 +287,37 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                         request_left_directory(app, tab);
                     } else {
                         crate::app::sessions::refresh_local_directory(tab);
+                    }
+                }
+                if let Some((old_name, new_name)) = local_action.rename_inline {
+                    tab.local_rename = None;
+                    tab.local_rename_pending = None;
+                    tab.local_selected.clear();
+                    tab.local_anchor = None;
+                    if left_remote {
+                        if let Some(session_id) = tab.left_session_id {
+                            let old_path = browser::join_path(&tab.local_cwd, &old_name);
+                            let new_path = browser::join_path(&tab.local_cwd, &new_name);
+                            if !app.ssh.rename_remote_entry(session_id, old_path, new_path) {
+                                app.toast(app.t("sftp_channel_unavailable"));
+                            }
+                        }
+                    } else {
+                        let old_path = crate::local_fs::resolve(&crate::local_fs::join(
+                            &tab.local_cwd,
+                            &old_name,
+                        ));
+                        let new_path = crate::local_fs::resolve(&crate::local_fs::join(
+                            &tab.local_cwd,
+                            &new_name,
+                        ));
+                        match std::fs::rename(&old_path, &new_path) {
+                            Ok(()) => crate::app::sessions::refresh_local_directory(tab),
+                            Err(error) => app.log(
+                                crate::domain::LogLevel::Error,
+                                format!("Could not rename {}: {error}", old_path.display()),
+                            ),
+                        }
                     }
                 }
                 if local_action.refresh {
@@ -332,22 +443,42 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                 app.set_sftp_right_host(tab, host_id);
             }
             if remote_action.go_up {
+                tab.remote_path_suggestions.clear();
+                tab.remote_rename = None;
+                tab.remote_rename_pending = None;
                 tab.remote_cwd = browser::parent_path(&tab.remote_cwd, true);
                 tab.remote_selected.clear();
                 tab.remote_anchor = None;
                 request_remote_directory(app, tab);
             }
             if let Some(path) = remote_action.navigate {
+                tab.remote_path_suggestions.clear();
+                tab.remote_rename = None;
+                tab.remote_rename_pending = None;
                 tab.remote_cwd = path;
                 tab.remote_selected.clear();
                 tab.remote_anchor = None;
                 request_remote_directory(app, tab);
             }
             if let Some(dir) = remote_action.open_dir {
+                tab.remote_path_suggestions.clear();
+                tab.remote_rename = None;
+                tab.remote_rename_pending = None;
                 tab.remote_cwd = browser::join_path(&tab.remote_cwd, &dir);
                 tab.remote_selected.clear();
                 tab.remote_anchor = None;
                 request_remote_directory(app, tab);
+            }
+            if let Some((old_name, new_name)) = remote_action.rename_inline {
+                tab.remote_rename = None;
+                tab.remote_rename_pending = None;
+                tab.remote_selected.clear();
+                tab.remote_anchor = None;
+                let old_path = browser::join_path(&tab.remote_cwd, &old_name);
+                let new_path = browser::join_path(&tab.remote_cwd, &new_name);
+                if !app.ssh.rename_remote_entry(tab.id, old_path, new_path) {
+                    app.toast(app.t("sftp_channel_unavailable"));
+                }
             }
             if remote_action.refresh {
                 request_remote_directory(app, tab);
@@ -441,6 +572,33 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
     );
 
     actions::action_bar(app, ui, tab, palette);
+}
+
+fn paint_drop_overlay(ui: &Ui, rect: Rect, app: &ShellCoreApp, palette: Palette) {
+    let overlay = rect.shrink(3.0);
+    ui.painter().rect_filled(
+        overlay,
+        CornerRadius::same(5),
+        egui::Color32::from_rgba_unmultiplied(
+            palette.accent.r(),
+            palette.accent.g(),
+            palette.accent.b(),
+            28,
+        ),
+    );
+    ui.painter().rect_stroke(
+        overlay,
+        CornerRadius::same(5),
+        Stroke::new(2.0, palette.accent),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        overlay.center(),
+        egui::Align2::CENTER_CENTER,
+        app.t("drop_to_upload"),
+        FontId::proportional(14.0),
+        palette.text,
+    );
 }
 
 fn request_remote_directory(app: &mut ShellCoreApp, tab: &mut SessionTab) {

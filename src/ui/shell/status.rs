@@ -52,6 +52,23 @@ pub fn status_bar(app: &mut ShellCoreApp, ui: &mut Ui) {
                         .monospace()
                         .color(palette.muted),
                 );
+                if app.highlight_hits > 0
+                    && app
+                        .workspace
+                        .active_tab()
+                        .is_some_and(|tab| tab.kind == TabKind::Terminal)
+                {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}",
+                            app.highlight_hits,
+                            app.t("highlight_hits")
+                        ))
+                        .size(13.0)
+                        .monospace()
+                        .color(palette.amber),
+                    );
+                }
                 if let Some(error) = &app.storage_error {
                     ui.label(
                         RichText::new(format!("{}: {error}", app.t("storage")))

@@ -1,11 +1,15 @@
 use eframe::egui::{self, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Ui, Vec2};
 
 use crate::app::ShellCoreApp;
-use crate::domain::{find_host, SessionTab, TerminalSelection};
+use crate::domain::{find_host, HighlightRule, SessionTab, TerminalSearch, TerminalSelection};
+use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::theme::{Palette, TerminalPalette};
 use crate::ui::clipboard::copy_text;
-use crate::ui::components::{context_menu_item, context_menu_separator, prepare_context_menu};
+use crate::ui::components::{
+    context_menu_item, context_menu_separator, icon_button, prepare_context_menu,
+};
+use crate::ui::text_input::TextInput;
 
 pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: Palette) {
     if find_host(&app.hosts, tab.host_id).is_none() {
@@ -14,6 +18,18 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
         });
         return;
     }
+    let now = ui.input(|input| input.time);
+    let query_changed = tab.terminal_search.query != tab.terminal_search.matched_query;
+    let generation_changed = tab.terminal_search.generation != tab.terminal.generation();
+    if tab.terminal_search.open
+        && (query_changed || (generation_changed && now - tab.terminal_search.last_checked >= 0.25))
+    {
+        tab.terminal_search.last_checked = now;
+        if tab.terminal.refresh_search(&mut tab.terminal_search) {
+            tab.scroll_to_bottom = false;
+        }
+    }
+    let lang = app.settings.language;
     let zoom = app.settings.terminal_zoom;
     let terminal_palette = TerminalPalette::for_theme(app.settings.terminal_theme);
     let available = ui.available_size();
@@ -186,6 +202,14 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                     tab.terminal_selection = None;
                 }
             }
+            if app.settings.copy_on_select
+                && (response.drag_stopped()
+                    || response.double_clicked()
+                    || response.triple_clicked())
+                && tab.terminal_selection.is_some()
+            {
+                copy_selection = true;
+            }
 
             let copy_label = app.t("copy");
             let paste_label = app.t("paste");
@@ -241,6 +265,9 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                     cursor_col: cols.saturating_sub(1),
                 });
             }
+            if app.settings.middle_click_paste && response.middle_clicked() {
+                paste_from_clipboard = true;
+            }
             if copy_selection {
                 let text = tab.terminal.with_screen(|screen| {
                     tab.terminal_selection
@@ -283,21 +310,150 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                 CornerRadius::same(2),
                 terminal_palette.background,
             );
-            tab.terminal.with_screen(|screen| {
-                paint_screen(
+            let search = (tab.terminal_search.open
+                && tab.terminal_search.generation == tab.terminal.generation())
+            .then_some(&tab.terminal_search);
+            let highlight_rules = &app.settings.highlight_rules;
+            let hits = tab
+                .terminal
+                .with_screen(|screen| {
+                    paint_screen(
+                        ui,
+                        screen_rect,
+                        screen,
+                        &font,
+                        char_width,
+                        line_height,
+                        terminal_palette,
+                        tab.terminal_selection,
+                        search,
+                        highlight_rules,
+                    )
+                })
+                .unwrap_or(0);
+            app.highlight_hits = hits;
+            if tab.terminal_search.open {
+                let action = search_bar(
                     ui,
                     screen_rect,
-                    screen,
-                    &font,
-                    char_width,
-                    line_height,
-                    terminal_palette,
-                    tab.terminal_selection,
+                    tab.id,
+                    &mut tab.terminal_search,
+                    palette,
+                    lang,
                 );
-            });
+                match action {
+                    SearchAction::Next => tab.search_step(true),
+                    SearchAction::Previous => tab.search_step(false),
+                    SearchAction::Close => {
+                        tab.terminal_search.open = false;
+                        app.pending_focus_tab = Some(tab.id);
+                    }
+                    SearchAction::None => {}
+                }
+            }
         });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchAction {
+    None,
+    Next,
+    Previous,
+    Close,
+}
+
+fn search_bar(
+    ui: &mut Ui,
+    screen_rect: Rect,
+    tab_id: u64,
+    search: &mut TerminalSearch,
+    palette: Palette,
+    lang: crate::i18n::Language,
+) -> SearchAction {
+    let width = (screen_rect.width() - 16.0).clamp(180.0, 380.0);
+    let mut action = SearchAction::None;
+    egui::Area::new(egui::Id::unique(("terminal_search_bar", tab_id)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(
+            screen_rect.right() - width - 8.0,
+            screen_rect.top() + 8.0,
+        ))
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(palette.panel)
+                .stroke(egui::Stroke::new(1.0, palette.border_strong))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(7, 4))
+                .show(ui, |ui| {
+                    ui.set_width(width - 14.0);
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
+                        crate::icons::paint(ui, Icon::Search, icon_rect, palette.muted);
+                        let input = TextInput::singleline(&mut search.query)
+                            .desired_width((width - 190.0).max(60.0))
+                            .hint_text(tr(lang, "find_hint"))
+                            .font(FontId::monospace(13.0))
+                            .show(ui, palette, lang);
+                        if std::mem::take(&mut search.focus_pending) {
+                            input.request_focus();
+                        }
+                        let enter = ui.input(|state| state.key_pressed(egui::Key::Enter));
+                        if enter && (input.has_focus() || input.lost_focus()) {
+                            action = if ui.input(|state| state.modifiers.shift) {
+                                SearchAction::Previous
+                            } else {
+                                SearchAction::Next
+                            };
+                            input.request_focus();
+                        }
+                        let count = if search.matches.is_empty() {
+                            "0/0".to_owned()
+                        } else {
+                            format!("{}/{}", search.current + 1, search.matches.len())
+                        };
+                        ui.label(
+                            RichText::new(count)
+                                .size(11.0)
+                                .monospace()
+                                .color(palette.muted),
+                        );
+                        if icon_button(
+                            ui,
+                            palette,
+                            Icon::ChevronUp,
+                            12.0,
+                            tr(lang, "find_previous"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            action = SearchAction::Previous;
+                        }
+                        if icon_button(
+                            ui,
+                            palette,
+                            Icon::ChevronDown,
+                            12.0,
+                            tr(lang, "find_next"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            action = SearchAction::Next;
+                        }
+                        if icon_button(ui, palette, Icon::X, 12.0, tr(lang, "close"), false)
+                            .clicked()
+                        {
+                            action = SearchAction::Close;
+                        }
+                    });
+                });
+        });
+    action
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_screen(
     ui: &Ui,
     rect: Rect,
@@ -307,8 +463,20 @@ fn paint_screen(
     line_height: f32,
     terminal_palette: TerminalPalette,
     selection: Option<TerminalSelection>,
-) {
+    search: Option<&TerminalSearch>,
+    highlight_rules: &[HighlightRule],
+) -> usize {
     let (rows, cols) = screen.size();
+    let hits = paint_keyword_highlights(
+        ui,
+        rect,
+        screen,
+        rows,
+        cols,
+        char_width,
+        line_height,
+        highlight_rules,
+    );
     if let Some(selection) = selection {
         let ((start_row, start_col), (end_row, end_col)) = selection.ordered();
         let start_row = start_row.min(rows.saturating_sub(1));
@@ -336,6 +504,35 @@ fn paint_screen(
                 CornerRadius::ZERO,
                 terminal_palette.selection_fill(),
             );
+        }
+    }
+    if let Some(search) = search {
+        let offset = screen.scrollback();
+        for (index, matched) in search.matches.iter().enumerate() {
+            let row = matched.line as i64 - search.history_len as i64 + offset as i64;
+            if row < 0 || row >= i64::from(rows) {
+                continue;
+            }
+            let row = row as u16;
+            let start = matched.start_col.min(cols.saturating_sub(1));
+            let end = matched.end_col.min(cols.saturating_sub(1)).max(start);
+            let highlight = Rect::from_min_max(
+                egui::pos2(
+                    rect.left() + f32::from(start) * char_width,
+                    rect.top() + f32::from(row) * line_height,
+                ),
+                egui::pos2(
+                    rect.left() + f32::from(end + 1) * char_width,
+                    rect.top() + f32::from(row + 1) * line_height,
+                ),
+            );
+            let fill = if index == search.current {
+                Color32::from_rgba_unmultiplied(255, 145, 0, 140)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 205, 60, 70)
+            };
+            ui.painter()
+                .rect_filled(highlight, CornerRadius::same(1), fill);
         }
     }
     for row in 0..rows {
@@ -386,6 +583,108 @@ fn paint_screen(
         );
         ui.painter()
             .rect_filled(cursor, CornerRadius::ZERO, terminal_palette.cursor);
+    }
+    hits
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_keyword_highlights(
+    ui: &Ui,
+    rect: Rect,
+    screen: &vt100::Screen,
+    rows: u16,
+    cols: u16,
+    char_width: f32,
+    line_height: f32,
+    rules: &[HighlightRule],
+) -> usize {
+    if rules.iter().all(|rule| rule.keyword.trim().is_empty()) {
+        return 0;
+    }
+    let mut hits = 0;
+    for row in 0..rows {
+        let mut text = String::new();
+        let mut columns = Vec::new();
+        for col in 0..cols {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            columns.push((text.len(), col));
+            let contents = cell.contents();
+            if contents.is_empty() {
+                text.push(' ');
+            } else {
+                text.push_str(contents);
+            }
+        }
+        let spans = keyword_spans(&text, &columns, rules);
+        if spans.is_empty() {
+            continue;
+        }
+        hits += spans.len();
+        let row_rect = Rect::from_min_size(
+            egui::pos2(rect.left(), rect.top() + f32::from(row) * line_height),
+            Vec2::new(rect.width(), line_height),
+        );
+        let tint = spans[0].2;
+        ui.painter().rect_filled(
+            row_rect,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(tint[0], tint[1], tint[2], 26),
+        );
+        for (start, end, color) in spans {
+            let highlight = Rect::from_min_max(
+                egui::pos2(rect.left() + f32::from(start) * char_width, row_rect.top()),
+                egui::pos2(
+                    rect.left() + f32::from(end + 1) * char_width,
+                    row_rect.bottom(),
+                ),
+            );
+            ui.painter().rect_filled(
+                highlight,
+                CornerRadius::same(1),
+                Color32::from_rgba_unmultiplied(color[0], color[1], color[2], 72),
+            );
+        }
+    }
+    hits
+}
+
+fn keyword_spans(
+    text: &str,
+    columns: &[(usize, u16)],
+    rules: &[HighlightRule],
+) -> Vec<(u16, u16, [u8; 3])> {
+    let haystack = text.to_ascii_lowercase();
+    let mut spans = Vec::new();
+    for rule in rules {
+        let keyword = rule.keyword.trim();
+        if keyword.is_empty() {
+            continue;
+        }
+        let needle = keyword.to_ascii_lowercase();
+        for (start, matched) in haystack.match_indices(&needle) {
+            let end = start + matched.len();
+            spans.push((
+                byte_to_column(columns, start),
+                byte_to_column(columns, end.saturating_sub(1)),
+                rule.color,
+            ));
+        }
+    }
+    spans
+}
+
+fn byte_to_column(columns: &[(usize, u16)], byte: usize) -> u16 {
+    if columns.is_empty() {
+        return 0;
+    }
+    match columns.binary_search_by_key(&byte, |(offset, _)| *offset) {
+        Ok(index) => columns[index].1,
+        Err(index) => columns[index.saturating_sub(1)].1,
     }
 }
 
@@ -626,7 +925,7 @@ fn track_terminal_input(events: &[egui::Event], line: &mut String) -> Vec<Tracke
                 append_command_text(line, text, &mut submitted);
             }
             egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
-                append_command_text(line, &text, &mut submitted);
+                append_command_text(line, text.as_str(), &mut submitted);
             }
             egui::Event::Paste(text) => append_command_text(line, text, &mut submitted),
             egui::Event::Key {
@@ -1032,6 +1331,31 @@ mod tests {
         let selection = line_selection(parser.screen(), 0).unwrap();
 
         assert_eq!(selection_text(parser.screen(), selection), "top -b -n 1");
+    }
+
+    #[test]
+    fn keyword_spans_map_matches_to_cell_columns() {
+        let columns = vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)];
+        let rules = vec![HighlightRule {
+            keyword: "error".to_owned(),
+            color: [255, 0, 0],
+        }];
+
+        assert_eq!(
+            keyword_spans("ERROR", &columns, &rules),
+            vec![(0, 4, [255, 0, 0])]
+        );
+    }
+
+    #[test]
+    fn keyword_spans_ignore_empty_rules() {
+        let columns = vec![(0, 0)];
+        let rules = vec![HighlightRule {
+            keyword: "  ".to_owned(),
+            color: [1, 2, 3],
+        }];
+
+        assert!(keyword_spans("x", &columns, &rules).is_empty());
     }
 
     #[test]

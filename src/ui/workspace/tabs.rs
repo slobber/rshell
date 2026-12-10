@@ -38,8 +38,16 @@ pub(super) fn tab_strip(
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
                         for (index, tab) in pane.tabs.iter().enumerate() {
                             let connected = app.connected_hosts.contains(&tab.host_id);
-                            let response =
-                                draw_tab(ui, tab, index == pane.active, connected, palette);
+                            let host_color = crate::domain::find_host(&app.hosts, tab.host_id)
+                                .and_then(|host| host.color);
+                            let response = draw_tab(
+                                ui,
+                                tab,
+                                index == pane.active,
+                                connected,
+                                host_color,
+                                palette,
+                            );
                             if response.drag_started() {
                                 start_drag = Some(TabDrag {
                                     tab_id: tab.id,
@@ -215,6 +223,8 @@ pub(super) fn tab_strip(
     }
     if let Some(tab_id) = close_tab {
         app.ssh.close_tab(tab_id);
+        app.session_log.stop(tab_id);
+        app.pending_startup_commands.remove(&tab_id);
         if let Some(index) = pane.tabs.iter().position(|tab| tab.id == tab_id) {
             let removed = pane.tabs.remove(index);
             if pane.active >= pane.tabs.len() {
@@ -247,6 +257,7 @@ fn draw_tab(
     tab: &SessionTab,
     active: bool,
     connected: bool,
+    host_color: Option<[u8; 3]>,
     palette: Palette,
 ) -> TabVisualResponse {
     let width = (tab.title.chars().count() as f32 * 6.6 + 58.0).clamp(120.0, 220.0);
@@ -264,11 +275,13 @@ fn draw_tab(
         fill,
     );
     if active {
-        let accent = match tab.kind {
-            TabKind::Sftp => palette.purple,
-            TabKind::Rdp => palette.cyan,
-            TabKind::Terminal => palette.accent,
-        };
+        let accent = host_color
+            .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+            .unwrap_or(match tab.kind {
+                TabKind::Sftp => palette.purple,
+                TabKind::Rdp => palette.cyan,
+                TabKind::Terminal => palette.accent,
+            });
         ui.painter().rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)),
             CornerRadius::ZERO,
@@ -300,11 +313,13 @@ fn draw_tab(
             TabKind::Terminal => Icon::Terminal,
         },
         icon_rect,
-        if active {
-            palette.accent
-        } else {
-            palette.muted
-        },
+        host_color
+            .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+            .unwrap_or(if active {
+                palette.accent
+            } else {
+                palette.muted
+            }),
     );
     let title_clip = Rect::from_min_max(
         egui::pos2(rect.left() + 30.0, rect.top()),

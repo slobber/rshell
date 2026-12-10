@@ -1,15 +1,19 @@
 use eframe::egui::{
-    self, Align, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+    self, Align, ComboBox, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense,
+    Stroke, Ui, Vec2,
 };
 
 use crate::app::{ConsoleTab, LogSelection, ShellCoreApp};
 use crate::domain::{format_bytes, LogEntry, LogLevel, TransferStatus, TunnelState};
 use crate::icons::Icon;
+use crate::ssh::TunnelMode;
 use crate::theme::Palette;
 use crate::ui::clipboard::copy_text;
 use crate::ui::components::{
-    context_menu_item, context_menu_separator, icon_button, prepare_context_menu, progress_bar,
+    context_menu_item, context_menu_separator, icon_button, prepare_context_menu, primary_button,
+    progress_bar,
 };
+use crate::ui::text_input::singleline_input;
 
 pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui) {
     let palette = Palette::for_mode(app.settings.theme);
@@ -543,10 +547,89 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
 }
 
 fn tunnels(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
+    let mut start = false;
+    let mut stop = None;
+    let local_label = app.t("tunnel_mode_local");
+    let remote_label = app.t("tunnel_mode_remote");
+    let dynamic_label = app.t("tunnel_mode_dynamic");
     Frame::new()
         .fill(palette.canvas)
         .inner_margin(Margin::symmetric(7, 5))
         .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ComboBox::from_id_salt("tunnel_mode")
+                    .width(110.0)
+                    .selected_text(match app.tunnel_mode {
+                        TunnelMode::Local => local_label,
+                        TunnelMode::Remote => remote_label,
+                        TunnelMode::Dynamic => dynamic_label,
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut app.tunnel_mode, TunnelMode::Local, local_label);
+                        ui.selectable_value(&mut app.tunnel_mode, TunnelMode::Remote, remote_label);
+                        ui.selectable_value(
+                            &mut app.tunnel_mode,
+                            TunnelMode::Dynamic,
+                            dynamic_label,
+                        );
+                    });
+                singleline_input(
+                    ui,
+                    palette,
+                    app.settings.language,
+                    &mut app.tunnel_bind_address,
+                    96.0,
+                    false,
+                    None,
+                );
+                ui.label(RichText::new(":").size(12.0).color(palette.muted));
+                singleline_input(
+                    ui,
+                    palette,
+                    app.settings.language,
+                    &mut app.tunnel_bind_port,
+                    50.0,
+                    false,
+                    None,
+                );
+                if app.tunnel_mode == TunnelMode::Dynamic {
+                    ui.label(RichText::new("SOCKS5").size(12.0).color(palette.muted));
+                } else {
+                    ui.label(RichText::new("→").size(12.0).color(palette.muted));
+                    singleline_input(
+                        ui,
+                        palette,
+                        app.settings.language,
+                        &mut app.tunnel_target_host,
+                        130.0,
+                        false,
+                        None,
+                    );
+                    ui.label(RichText::new(":").size(12.0).color(palette.muted));
+                    singleline_input(
+                        ui,
+                        palette,
+                        app.settings.language,
+                        &mut app.tunnel_target_port,
+                        50.0,
+                        false,
+                        None,
+                    );
+                }
+                if primary_button(ui, palette, app.t("start_tunnel")).clicked() {
+                    start = true;
+                }
+            });
+            ui.label(
+                RichText::new(match app.tunnel_mode {
+                    TunnelMode::Local => app.t("tunnel_hint_local"),
+                    TunnelMode::Remote => app.t("tunnel_hint_remote"),
+                    TunnelMode::Dynamic => app.t("tunnel_hint_dynamic"),
+                })
+                .size(11.0)
+                .color(palette.muted),
+            );
+            ui.add_space(2.0);
             if app.tunnels.is_empty() {
                 empty_console(ui, palette, Icon::Network, app.t("no_active_tunnels"));
                 return;
@@ -558,9 +641,11 @@ fn tunnels(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                     for tunnel in &app.tunnels {
                         ui.horizontal(|ui| {
                             let color = match tunnel.state {
+                                TunnelState::Connecting | TunnelState::Reconnecting => {
+                                    palette.amber
+                                }
                                 TunnelState::Online => palette.green,
-                                TunnelState::Reconnecting => palette.amber,
-                                TunnelState::Stopped => palette.red,
+                                TunnelState::Error | TunnelState::Stopped => palette.red,
                             };
                             ui.painter().circle_filled(
                                 egui::pos2(ui.cursor().left() + 4.0, ui.cursor().top() + 9.0),
@@ -576,6 +661,11 @@ fn tunnels(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                     .color(palette.cyan),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(ui, palette, Icon::X, 11.0, app.t("stop"), false)
+                                    .clicked()
+                                {
+                                    stop = Some(tunnel.id);
+                                }
                                 ui.label(
                                     RichText::new(&tunnel.traffic)
                                         .size(13.0)
@@ -587,6 +677,12 @@ fn tunnels(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                     }
                 });
         });
+    if start {
+        app.start_tunnel();
+    }
+    if let Some(tunnel_id) = stop {
+        app.stop_tunnel(tunnel_id);
+    }
 }
 
 fn empty_console(ui: &mut Ui, palette: Palette, icon: Icon, text: &str) {

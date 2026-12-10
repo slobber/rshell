@@ -22,8 +22,14 @@ mod history;
 mod hosts;
 mod keys;
 mod known_hosts;
+mod recent;
+mod session_logs;
 
 pub use history::{CommandHistoryEntry, CommandHistoryRecord};
+pub use session_logs::{
+    append_lines as append_session_log_lines, ensure_schema as ensure_session_log_schema,
+    search as search_session_logs, SessionLogEntry, SessionLogRecord,
+};
 
 #[derive(Clone, Debug)]
 pub struct SavedKeySummary {
@@ -92,7 +98,11 @@ impl Persistence {
                     username_enc BLOB,
                     secret_enc BLOB,
                     gateway TEXT NOT NULL DEFAULT '',
+                    jump_host_id INTEGER,
                     environment TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    startup_command TEXT NOT NULL DEFAULT '',
+                    color TEXT,
                     keep_alive INTEGER NOT NULL DEFAULT 30,
                     backend_type TEXT NOT NULL DEFAULT 'ssh',
                     wsl_distro TEXT,
@@ -128,6 +138,25 @@ impl Persistence {
                     ON command_history(session_uid, id);
                  CREATE INDEX IF NOT EXISTS idx_command_history_context
                     ON command_history(host_ip, username, cwd, id);
+                 CREATE TABLE IF NOT EXISTS session_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_uid TEXT NOT NULL,
+                    host_name TEXT NOT NULL,
+                    host_ip TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_session_logs_created
+                    ON session_logs(created_at);
+                 CREATE INDEX IF NOT EXISTS idx_session_logs_host
+                    ON session_logs(host_ip, created_at);
+                 CREATE TABLE IF NOT EXISTS recent_hosts (
+                    host_id INTEGER PRIMARY KEY,
+                    opened_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_recent_hosts_opened
+                    ON recent_hosts(opened_at);
                  CREATE TABLE IF NOT EXISTS app_settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -141,8 +170,12 @@ impl Persistence {
         self.ensure_column("hosts", "key_id", "INTEGER")?;
         self.ensure_column("hosts", "os_kind", "TEXT NOT NULL DEFAULT 'unknown'")?;
         self.ensure_column("hosts", "rdp_mode", "INTEGER")?;
+        self.ensure_column("hosts", "color", "TEXT")?;
+        self.ensure_column("hosts", "note", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column("hosts", "startup_command", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column("hosts", "jump_host_id", "INTEGER")?;
         self.conn
-            .execute_batch("PRAGMA user_version = 5;")
+            .execute_batch("PRAGMA user_version = 6;")
             .map_err(|error| error.to_string())
     }
 
@@ -273,6 +306,22 @@ impl Persistence {
         }
         transaction.commit().map_err(|error| error.to_string())
     }
+
+    pub fn append_session_log_lines(&mut self, records: &[SessionLogRecord]) -> Result<(), String> {
+        session_logs::append_lines(&mut self.conn, records)
+    }
+
+    pub fn search_session_logs(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionLogEntry>, String> {
+        session_logs::search(&self.conn, query, limit)
+    }
+
+    pub fn clear_session_logs(&mut self) -> Result<(), String> {
+        session_logs::clear(&mut self.conn)
+    }
 }
 
 #[cfg(test)]
@@ -305,7 +354,11 @@ mod tests {
             key_id: None,
             secret: "secret-password-value".to_owned(),
             gateway: "direct".to_owned(),
+            jump_host_id: Some(7),
             environment: "TEST".to_owned(),
+            note: "production database\nrestart carefully".to_owned(),
+            startup_command: "cd /srv && tmux attach".to_owned(),
+            color: Some([255, 0, 128]),
             keep_alive: 30,
             backend: ConnectionBackend::Ssh,
             os: crate::domain::HostOs::Ubuntu,
@@ -330,6 +383,13 @@ mod tests {
         assert_eq!(loaded[0].hosts[0].user, "secret-user-value");
         assert_eq!(loaded[0].hosts[0].secret, "secret-password-value");
         assert_eq!(loaded[0].hosts[0].os, crate::domain::HostOs::Ubuntu);
+        assert_eq!(
+            loaded[0].hosts[0].note,
+            "production database\nrestart carefully"
+        );
+        assert_eq!(loaded[0].hosts[0].color, Some([255, 0, 128]));
+        assert_eq!(loaded[0].hosts[0].jump_host_id, Some(7));
+        assert_eq!(loaded[0].hosts[0].startup_command, "cd /srv && tmux attach");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -355,7 +415,11 @@ mod tests {
             key_id: None,
             secret: "saved-rdp-password".to_owned(),
             gateway: String::new(),
+            jump_host_id: None,
             environment: "TEST".to_owned(),
+            note: String::new(),
+            startup_command: String::new(),
+            color: None,
             keep_alive: 30,
             backend: ConnectionBackend::Rdp,
             os: crate::domain::HostOs::Windows,

@@ -7,6 +7,7 @@ pub mod icons;
 pub mod local_fs;
 pub mod rdp;
 pub mod security;
+pub mod session_log;
 pub mod ssh;
 pub mod storage;
 pub mod theme;

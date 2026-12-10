@@ -29,6 +29,36 @@ impl ShellCoreApp {
         self.hosts.iter().any(|folder| folder.host_count() > 0)
     }
 
+    pub fn recent_host_previews(&self, limit: usize) -> Vec<Host> {
+        self.recent_hosts
+            .iter()
+            .filter_map(|id| find_host(&self.hosts, *id).cloned())
+            .take(limit)
+            .collect()
+    }
+
+    pub fn open_session_logs(&mut self) {
+        self.session_logs_open = true;
+        self.session_log_query.clear();
+        self.session_log_queried.clear();
+        self.session_log_clear_confirm = false;
+        self.session_log_results = self.search_session_logs("");
+    }
+
+    pub(crate) fn search_session_logs(&self, query: &str) -> Vec<crate::storage::SessionLogEntry> {
+        let Some(storage) = &self.storage else {
+            return Vec::new();
+        };
+        storage.search_session_logs(query, 300).unwrap_or_default()
+    }
+
+    pub(crate) fn clear_session_logs(&mut self) -> Result<(), String> {
+        let Some(storage) = &mut self.storage else {
+            return Err("Storage is not available".to_owned());
+        };
+        storage.clear_session_logs()
+    }
+
     pub fn connected_ssh_hosts(&self) -> Vec<(u64, String)> {
         fn visit(
             folders: &[HostFolder],

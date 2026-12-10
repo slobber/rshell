@@ -55,7 +55,8 @@ impl Persistence {
             .prepare(
                 "SELECT id, folder_id, name, ip, port, auth_type,
                         username_enc, secret_enc, gateway, environment, keep_alive,
-                        backend_type, wsl_distro, key_source, key_id, os_kind, rdp_mode
+                        backend_type, wsl_distro, key_source, key_id, os_kind, rdp_mode,
+                        color, note, startup_command, jump_host_id
                  FROM hosts ORDER BY sort_order, id",
             )
             .map_err(|error| error.to_string())?;
@@ -79,6 +80,10 @@ impl Persistence {
                     row.get::<_, Option<i64>>(14)?,
                     row.get::<_, String>(15)?,
                     row.get::<_, Option<i64>>(16)?,
+                    row.get::<_, Option<String>>(17)?,
+                    row.get::<_, String>(18)?,
+                    row.get::<_, String>(19)?,
+                    row.get::<_, Option<i64>>(20)?,
                 ))
             })
             .map_err(|error| error.to_string())?;
@@ -101,6 +106,10 @@ impl Persistence {
                 key_id,
                 os_kind,
                 rdp_mode,
+                color,
+                note,
+                startup_command,
+                jump_host_id,
             ) = row.map_err(|error| error.to_string())?;
             let auth = AuthKind::parse(&auth_type);
             let key_source = KeySource::parse(&key_source);
@@ -136,7 +145,11 @@ impl Persistence {
                     key_id: key_id.map(|id| id as u64),
                     secret: secret.unwrap_or_default(),
                     gateway,
+                    jump_host_id: jump_host_id.map(|id| id as u64),
                     environment,
+                    note,
+                    startup_command,
+                    color: parse_color(color),
                     keep_alive,
                     backend,
                     os: crate::domain::HostOs::parse(&os_kind),
@@ -240,9 +253,10 @@ impl Persistence {
                             (id, folder_id, name, ip, port, auth_type, username_enc,
                              secret_enc, gateway, environment, keep_alive,
                              backend_type, wsl_distro, key_source, key_id,
-                             os_kind, rdp_mode, sort_order)
+                             os_kind, rdp_mode, color, note, startup_command,
+                             jump_host_id, sort_order)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                                 ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                                 ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                         params![
                             host.id as i64,
                             folder.id as i64,
@@ -261,6 +275,10 @@ impl Persistence {
                             host.key_id.map(|id| id as i64),
                             host.os.as_str(),
                             host.rdp_mode.to_db(),
+                            color_hex(host.color),
+                            host.note,
+                            host.startup_command,
+                            host.jump_host_id.map(|id| id as i64),
                             index as i64
                         ],
                     )
@@ -291,5 +309,35 @@ impl Persistence {
             .execute("DELETE FROM saved_keys", [])
             .map_err(|error| error.to_string())?;
         Ok(())
+    }
+}
+
+fn color_hex(color: Option<[u8; 3]>) -> Option<String> {
+    color.map(|rgb| format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]))
+}
+
+fn parse_color(value: Option<String>) -> Option<[u8; 3]> {
+    let value = value?;
+    let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
+    if hex.len() != 6 {
+        return None;
+    }
+    Some([
+        u8::from_str_radix(&hex[0..2], 16).ok()?,
+        u8::from_str_radix(&hex[2..4], 16).ok()?,
+        u8::from_str_radix(&hex[4..6], 16).ok()?,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{color_hex, parse_color};
+
+    #[test]
+    fn host_color_round_trips_hex() {
+        assert_eq!(color_hex(Some([255, 0, 128])).as_deref(), Some("#ff0080"));
+        assert_eq!(parse_color(Some("#ff0080".to_owned())), Some([255, 0, 128]));
+        assert_eq!(parse_color(Some("not-a-color".to_owned())), None);
+        assert_eq!(parse_color(None), None);
     }
 }

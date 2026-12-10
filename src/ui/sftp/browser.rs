@@ -1,5 +1,7 @@
+use std::time::{Duration, Instant};
+
 use super::*;
-use crate::domain::{Host, SftpColumnWidths, TransferDirection};
+use crate::domain::{Host, SftpColumnWidths, SftpRename, TransferDirection};
 use crate::ui::components::{
     context_menu_item, context_menu_separator, host_icon, prepare_context_menu,
 };
@@ -17,6 +19,7 @@ pub(super) struct BrowserAction {
     pub(super) transfer: Option<(TransferDirection, Vec<String>)>,
     pub(super) new_folder: bool,
     pub(super) rename: Option<String>,
+    pub(super) rename_inline: Option<(String, String)>,
     pub(super) delete: Option<(String, bool)>,
     pub(super) chmod: Option<String>,
     pub(super) hash: Option<String>,
@@ -28,6 +31,9 @@ pub(super) fn browser_pane(
     side: SftpPaneSide,
     path: &str,
     path_input: &mut String,
+    path_suggestions: &mut Vec<String>,
+    inline_rename: &mut Option<SftpRename>,
+    rename_pending: &mut Option<(String, Instant)>,
     entries: &[FileEntry],
     selected: &mut Vec<String>,
     selection_anchor: &mut Option<usize>,
@@ -157,6 +163,10 @@ pub(super) fn browser_pane(
             palette.text,
         );
     }
+    let mut action = BrowserAction {
+        source_change,
+        ..Default::default()
+    };
     let path_rect = Rect::from_min_max(
         egui::pos2(path_left, field_top),
         egui::pos2(header_rect.right() - 76.0, field_top + field_height),
@@ -169,6 +179,40 @@ pub(super) fn browser_pane(
         .put(ui, path_rect, palette, app.settings.language);
     let navigate_requested =
         path_response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    if path_response.has_focus() {
+        if path_response.changed() || path_response.gained_focus() {
+            *path_suggestions = path_suggestions_for(path_input, path, entries, remote);
+        }
+        if !path_suggestions.is_empty() {
+            let mut chosen = None;
+            egui::Popup::from_response(&path_response)
+                .open(true)
+                .width(path_rect.width().clamp(180.0, 460.0))
+                .show(|ui| {
+                    ui.set_min_width(path_rect.width().clamp(180.0, 460.0));
+                    for suggestion in path_suggestions.iter().take(8) {
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(suggestion)
+                                    .size(13.0)
+                                    .monospace()
+                                    .color(palette.text_soft),
+                            )
+                            .clicked()
+                        {
+                            chosen = Some(suggestion.clone());
+                            ui.close();
+                        }
+                    }
+                });
+            if let Some(path) = chosen {
+                action.navigate = Some(path);
+            }
+        }
+    } else {
+        path_suggestions.clear();
+    }
     let up_rect = Rect::from_center_size(
         egui::pos2(header_rect.right() - 48.0, field_center),
         Vec2::splat(24.0),
@@ -241,10 +285,39 @@ pub(super) fn browser_pane(
         columns_state,
     );
     let table_columns = columns(width, remote, *columns_state);
-    let mut action = BrowserAction {
-        source_change,
-        ..Default::default()
-    };
+    if let Some((name, at)) = rename_pending.clone() {
+        let now = Instant::now();
+        if now >= at {
+            *rename_pending = None;
+            if inline_rename.is_none() {
+                *inline_rename = Some(SftpRename {
+                    name: name.clone(),
+                    input: name,
+                    focus_pending: true,
+                });
+            }
+        } else {
+            ui.ctx()
+                .request_repaint_after(at.saturating_duration_since(now));
+        }
+    }
+    let pointer_over = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|pointer| ui.max_rect().contains(pointer));
+    if inline_rename.is_none()
+        && pointer_over
+        && selected.len() == 1
+        && ui.memory(|memory| memory.focused().is_none())
+        && ui.input(|input| input.key_pressed(egui::Key::F2))
+    {
+        let name = selected[0].clone();
+        *inline_rename = Some(SftpRename {
+            name: name.clone(),
+            input: name,
+            focus_pending: true,
+        });
+    }
     table_header_response.context_menu(|ui| {
         background_context_menu(ui, palette, app.settings.language, &mut action);
     });
@@ -252,6 +325,12 @@ pub(super) fn browser_pane(
         action.navigate = Some(path_input.trim().to_owned());
     }
     let row_height = 28.0;
+    let parent_label = if remote {
+        parent_path(path, true)
+    } else {
+        crate::local_fs::parent(path)
+    };
+    let can_go_up = parent_label != path;
     let table_height = ui.available_height();
     ui.allocate_ui_with_layout(
         Vec2::new(width, table_height),
@@ -277,12 +356,43 @@ pub(super) fn browser_pane(
                                     );
                                 });
                             }
+                            if can_go_up {
+                                let parent_entry = FileEntry {
+                                    name: "..".to_owned(),
+                                    is_dir: true,
+                                    size: 0,
+                                    modified: String::new(),
+                                    perm: String::new(),
+                                    owner: String::new(),
+                                    archive: false,
+                                    symlink: false,
+                                };
+                                let response = file_row(
+                                    ui,
+                                    &parent_entry,
+                                    false,
+                                    false,
+                                    remote,
+                                    &table_columns,
+                                    width,
+                                    row_height,
+                                    palette,
+                                )
+                                .on_hover_text(app.t("parent_folder"));
+                                if response.double_clicked() {
+                                    action.go_up = true;
+                                }
+                            }
                             for (index, entry) in entries.iter().enumerate() {
                                 let selected_row = selected.iter().any(|name| name == &entry.name);
+                                let renaming = inline_rename
+                                    .as_ref()
+                                    .is_some_and(|rename| rename.name == entry.name);
                                 let response = file_row(
                                     ui,
                                     entry,
                                     selected_row,
+                                    renaming,
                                     remote,
                                     &table_columns,
                                     width,
@@ -291,14 +401,36 @@ pub(super) fn browser_pane(
                                 );
                                 if response.clicked() {
                                     let modifiers = ui.input(|input| input.modifiers);
-                                    update_selection(
-                                        selected,
-                                        selection_anchor,
-                                        entries,
-                                        index,
-                                        modifiers.shift,
-                                        modifiers.ctrl || modifiers.command,
-                                    );
+                                    let plain =
+                                        !modifiers.shift && !modifiers.ctrl && !modifiers.command;
+                                    if inline_rename
+                                        .as_ref()
+                                        .is_some_and(|rename| rename.name != entry.name)
+                                    {
+                                        *inline_rename = None;
+                                    }
+                                    if response.double_clicked() {
+                                        *rename_pending = None;
+                                    } else if plain
+                                        && selected_row
+                                        && selected.len() == 1
+                                        && inline_rename.is_none()
+                                    {
+                                        *rename_pending = Some((
+                                            entry.name.clone(),
+                                            Instant::now() + Duration::from_millis(350),
+                                        ));
+                                    } else {
+                                        *rename_pending = None;
+                                        update_selection(
+                                            selected,
+                                            selection_anchor,
+                                            entries,
+                                            index,
+                                            modifiers.shift,
+                                            modifiers.ctrl || modifiers.command,
+                                        );
+                                    }
                                 }
                                 if response.secondary_clicked() && !selected_row {
                                     selected.clear();
@@ -328,12 +460,64 @@ pub(super) fn browser_pane(
                                     names: drag_names,
                                 });
                                 if response.double_clicked() {
+                                    *rename_pending = None;
                                     if entry.is_dir {
                                         action.open_dir = Some(entry.name.clone());
                                     } else {
                                         action.open_file = Some(entry.name.clone());
                                     }
                                 }
+                                if renaming {
+                                    let mut cancel = false;
+                                    let mut commit = None;
+                                    if let Some(state) = inline_rename.as_mut() {
+                                        let name_rect = Rect::from_min_size(
+                                            egui::pos2(
+                                                response.rect.left() + 21.0,
+                                                response.rect.top() + 2.0,
+                                            ),
+                                            Vec2::new(
+                                                (table_columns.name - 22.0).max(60.0),
+                                                row_height - 4.0,
+                                            ),
+                                        );
+                                        let edit = TextInput::singleline(&mut state.input)
+                                            .desired_size(name_rect.size())
+                                            .font(FontId::proportional(13.0))
+                                            .put(ui, name_rect, palette, app.settings.language);
+                                        if std::mem::take(&mut state.focus_pending) {
+                                            edit.request_focus();
+                                        }
+                                        let (enter, escape) = ui.input(|input| {
+                                            (
+                                                input.key_pressed(egui::Key::Enter),
+                                                input.key_pressed(egui::Key::Escape),
+                                            )
+                                        });
+                                        if enter {
+                                            commit = Some((
+                                                state.name.clone(),
+                                                state.input.trim().to_owned(),
+                                            ));
+                                        } else if escape {
+                                            cancel = true;
+                                        }
+                                    }
+                                    if cancel {
+                                        *inline_rename = None;
+                                    } else if let Some((old, new)) = commit {
+                                        *inline_rename = None;
+                                        if !new.is_empty() && new != old {
+                                            action.rename_inline = Some((old, new));
+                                        }
+                                    }
+                                }
+                            }
+                            if inline_rename.as_ref().is_some_and(|rename| {
+                                !entries.iter().any(|entry| entry.name == rename.name)
+                            }) {
+                                *inline_rename = None;
+                                *rename_pending = None;
                             }
                             let remaining_height = ui.available_height().max(0.0);
                             if remaining_height > 0.0 {
@@ -344,6 +528,8 @@ pub(super) fn browser_pane(
                                 if background.clicked() {
                                     selected.clear();
                                     *selection_anchor = None;
+                                    *inline_rename = None;
+                                    *rename_pending = None;
                                 }
                                 background.context_menu(|ui| {
                                     background_context_menu(
@@ -792,6 +978,7 @@ fn file_row(
     ui: &mut Ui,
     entry: &FileEntry,
     selected: bool,
+    renaming: bool,
     remote: bool,
     columns: &Columns,
     width: f32,
@@ -835,21 +1022,23 @@ fn file_row(
             palette.accent
         },
     );
-    paint_ellipsized(
-        ui,
-        Rect::from_min_max(
-            egui::pos2(rect.left() + 23.0, rect.top()),
-            egui::pos2(rect.left() + 7.0 + columns.name - 5.0, rect.bottom()),
-        ),
-        &entry.name,
-        FontId::proportional(13.0),
-        if selected {
-            palette.accent
-        } else {
-            palette.text
-        },
-        false,
-    );
+    if !renaming {
+        paint_ellipsized(
+            ui,
+            Rect::from_min_max(
+                egui::pos2(rect.left() + 23.0, rect.top()),
+                egui::pos2(rect.left() + 7.0 + columns.name - 5.0, rect.bottom()),
+            ),
+            &entry.name,
+            FontId::proportional(13.0),
+            if selected {
+                palette.accent
+            } else {
+                palette.text
+            },
+            false,
+        );
+    }
     let mut x = rect.left() + 7.0 + columns.name;
     let mono = FontId::monospace(13.0);
     if remote {
@@ -910,6 +1099,94 @@ fn file_row(
     response
 }
 
+fn path_suggestions_for(
+    input: &str,
+    current: &str,
+    entries: &[FileEntry],
+    remote: bool,
+) -> Vec<String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let (mut parent, prefix) = split_typed_path(input, remote);
+    if parent.is_empty() {
+        parent = current.to_owned();
+    }
+    let names = if remote {
+        if normalize_remote(&parent) == normalize_remote(current) {
+            entries
+                .iter()
+                .filter(|entry| entry.is_dir)
+                .map(|entry| entry.name.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        }
+    } else {
+        crate::local_fs::list(&parent)
+            .map(|(_, entries)| {
+                entries
+                    .into_iter()
+                    .filter(|entry| entry.is_dir)
+                    .map(|entry| entry.name)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let prefix = prefix.to_lowercase();
+    let mut suggestions = names
+        .into_iter()
+        .filter(|name| name != "." && name != "..")
+        .filter(|name| name.to_lowercase().starts_with(&prefix))
+        .map(|name| join_path(&parent, &name))
+        .filter(|candidate| !same_path(candidate, current, remote))
+        .collect::<Vec<_>>();
+    suggestions.sort();
+    suggestions.dedup();
+    suggestions.truncate(8);
+    suggestions
+}
+
+fn split_typed_path(input: &str, remote: bool) -> (String, String) {
+    if remote {
+        if input.ends_with('/') {
+            (input.to_owned(), String::new())
+        } else if let Some((parent, prefix)) = input.rsplit_once('/') {
+            let parent = if parent.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("{parent}/")
+            };
+            (parent, prefix.to_owned())
+        } else {
+            (String::new(), input.to_owned())
+        }
+    } else if let Some(index) = input.rfind(['/', '\\']) {
+        (input[..=index].to_owned(), input[index + 1..].to_owned())
+    } else {
+        (String::new(), input.to_owned())
+    }
+}
+
+fn normalize_remote(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn same_path(candidate: &str, current: &str, remote: bool) -> bool {
+    if remote {
+        normalize_remote(candidate) == normalize_remote(current)
+    } else {
+        let normalize = |path: &str| path.trim_end_matches(['/', '\\']).to_lowercase();
+        normalize(candidate) == normalize(current)
+    }
+}
+
 pub(super) fn parent_path(path: &str, remote: bool) -> String {
     if path == "~" || path == "/" {
         return path.to_owned();
@@ -962,6 +1239,44 @@ mod tests {
             archive: false,
             symlink: false,
         }
+    }
+
+    fn dir_entry(name: &str) -> FileEntry {
+        FileEntry {
+            is_dir: true,
+            ..entry(name)
+        }
+    }
+
+    #[test]
+    fn typed_path_splits_parent_and_prefix() {
+        assert_eq!(
+            super::split_typed_path("/var/lo", true),
+            ("/var/".to_owned(), "lo".to_owned())
+        );
+        assert_eq!(
+            super::split_typed_path("/var/", true),
+            ("/var/".to_owned(), String::new())
+        );
+        assert_eq!(
+            super::split_typed_path("var", true),
+            (String::new(), "var".to_owned())
+        );
+    }
+
+    #[test]
+    fn remote_path_suggestions_filter_to_matching_directories() {
+        let entries = vec![dir_entry("var"), dir_entry("vagrant"), entry("values")];
+        assert_eq!(
+            super::path_suggestions_for("/va", "/", &entries, true),
+            vec!["/vagrant".to_owned(), "/var".to_owned()]
+        );
+    }
+
+    #[test]
+    fn remote_path_suggestions_need_the_parent_listing() {
+        let entries = vec![dir_entry("log")];
+        assert!(super::path_suggestions_for("/etc/lo", "/var/", &entries, true).is_empty());
     }
 
     #[test]

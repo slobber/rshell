@@ -24,6 +24,12 @@ pub enum SshAuthMaterial {
     Agent,
 }
 
+#[derive(Clone, Debug)]
+pub struct JumpConnection {
+    pub host: Host,
+    pub auth: SshAuthMaterial,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FileHashes {
     pub md5: String,
@@ -36,6 +42,13 @@ pub struct FileHashes {
 pub enum SshMode {
     Terminal { cols: u32, rows: u32 },
     Sftp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunnelMode {
+    Local,
+    Remote,
+    Dynamic,
 }
 
 #[derive(Debug)]
@@ -69,6 +82,17 @@ pub enum SshEvent {
         tab_id: u64,
         host_id: u64,
         message: String,
+    },
+    TunnelStarted {
+        tunnel_id: u64,
+        local: String,
+    },
+    TunnelFailed {
+        tunnel_id: u64,
+        message: String,
+    },
+    TunnelStopped {
+        tunnel_id: u64,
     },
     SftpHome {
         tab_id: u64,
@@ -159,6 +183,18 @@ enum SshCommand {
         mode: String,
     },
     CreateDirectory(String),
+    EnsureDirectory(String),
+    StartTunnel {
+        tunnel_id: u64,
+        mode: TunnelMode,
+        bind_address: String,
+        bind_port: u16,
+        target_host: String,
+        target_port: u16,
+    },
+    StopTunnel {
+        tunnel_id: u64,
+    },
     RenameEntry {
         old_path: String,
         new_path: String,
@@ -209,6 +245,7 @@ impl SshManager {
         tab_id: u64,
         host: Host,
         auth: SshAuthMaterial,
+        jump: Option<JumpConnection>,
         cols: u32,
         rows: u32,
     ) -> Result<(), String> {
@@ -216,6 +253,7 @@ impl SshManager {
             tab_id,
             host,
             auth,
+            jump,
             SshMode::Terminal {
                 cols: cols.max(20),
                 rows: rows.max(8),
@@ -228,8 +266,9 @@ impl SshManager {
         tab_id: u64,
         host: Host,
         auth: SshAuthMaterial,
+        jump: Option<JumpConnection>,
     ) -> Result<(), String> {
-        self.start_session(tab_id, host, auth, SshMode::Sftp)
+        self.start_session(tab_id, host, auth, jump, SshMode::Sftp)
     }
 
     pub fn open_local_terminal(
@@ -263,11 +302,21 @@ impl SshManager {
         tab_id: u64,
         host: Host,
         auth: SshAuthMaterial,
+        jump: Option<JumpConnection>,
         mode: SshMode,
     ) -> Result<(), String> {
         let host_id = host.id;
         let host_key = host_key_name(&host);
         let expected_host_key = self.known_hosts.get(&host_key).cloned();
+        let jump = jump.map(|connection| {
+            let host_key = host_key_name(&connection.host);
+            let expected_host_key = self.known_hosts.get(&host_key).cloned();
+            PreparedJump {
+                connection,
+                host_key,
+                expected_host_key,
+            }
+        });
         let event_tx = self.event_tx.clone();
         let sftp_sessions = self.sftp_sessions.clone();
         let (command_tx, command_rx) = tokio_mpsc::unbounded_channel();
@@ -295,6 +344,7 @@ impl SshManager {
                     host_key,
                     expected_host_key,
                     auth,
+                    jump,
                     mode,
                     commands: command_rx,
                     events: event_tx,
@@ -449,6 +499,38 @@ impl SshManager {
         self.send(tab_id, SshCommand::CreateDirectory(path))
     }
 
+    pub fn ensure_remote_directory(&self, tab_id: u64, path: String) -> bool {
+        self.send(tab_id, SshCommand::EnsureDirectory(path))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_tunnel(
+        &self,
+        tab_id: u64,
+        tunnel_id: u64,
+        mode: TunnelMode,
+        bind_address: String,
+        bind_port: u16,
+        target_host: String,
+        target_port: u16,
+    ) -> bool {
+        self.send(
+            tab_id,
+            SshCommand::StartTunnel {
+                tunnel_id,
+                mode,
+                bind_address,
+                bind_port,
+                target_host,
+                target_port,
+            },
+        )
+    }
+
+    pub fn stop_tunnel(&self, tab_id: u64, tunnel_id: u64) -> bool {
+        self.send(tab_id, SshCommand::StopTunnel { tunnel_id })
+    }
+
     pub fn rename_remote_entry(&self, tab_id: u64, old_path: String, new_path: String) -> bool {
         self.send(tab_id, SshCommand::RenameEntry { old_path, new_path })
     }
@@ -520,11 +602,18 @@ impl SshManager {
     }
 }
 
+#[derive(Clone, Debug)]
+struct RemoteForwardTarget {
+    local_host: String,
+    local_port: u16,
+}
+
 struct ClientHandler {
     tab_id: u64,
     host_key: String,
     expected_host_key: Option<String>,
     event_tx: Sender<SshEvent>,
+    remote_forwards: Arc<Mutex<HashMap<u16, RemoteForwardTarget>>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -551,6 +640,88 @@ impl client::Handler for ClientHandler {
         });
         Ok(!mismatch)
     }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let target = self
+            .remote_forwards
+            .lock()
+            .ok()
+            .and_then(|forwards| forward_target(&forwards, connected_port));
+        let Some(target) = target else {
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            let Ok(mut stream) =
+                tokio::net::TcpStream::connect((target.local_host.as_str(), target.local_port))
+                    .await
+            else {
+                return;
+            };
+            let mut channel = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut channel).await;
+        });
+        Ok(())
+    }
+}
+
+fn forward_target(
+    forwards: &HashMap<u16, RemoteForwardTarget>,
+    port: u32,
+) -> Option<RemoteForwardTarget> {
+    let port = u16::try_from(port).ok()?;
+    forwards.get(&port).cloned()
+}
+
+async fn socks5_target(stream: &mut tokio::net::TcpStream) -> Option<(String, u16)> {
+    let mut greeting = [0_u8; 2];
+    stream.read_exact(&mut greeting).await.ok()?;
+    if greeting[0] != 5 {
+        return None;
+    }
+    let mut methods = vec![0_u8; usize::from(greeting[1])];
+    stream.read_exact(&mut methods).await.ok()?;
+    stream.write_all(&[5, 0]).await.ok()?;
+
+    let mut request = [0_u8; 4];
+    stream.read_exact(&mut request).await.ok()?;
+    if request[0] != 5 || request[1] != 1 {
+        let _ = stream.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        return None;
+    }
+    let host = match request[3] {
+        1 => {
+            let mut address = [0_u8; 4];
+            stream.read_exact(&mut address).await.ok()?;
+            std::net::Ipv4Addr::from(address).to_string()
+        }
+        3 => {
+            let mut length = [0_u8; 1];
+            stream.read_exact(&mut length).await.ok()?;
+            let mut name = vec![0_u8; usize::from(length[0])];
+            stream.read_exact(&mut name).await.ok()?;
+            String::from_utf8_lossy(&name).into_owned()
+        }
+        4 => {
+            let mut address = [0_u8; 16];
+            stream.read_exact(&mut address).await.ok()?;
+            std::net::Ipv6Addr::from(address).to_string()
+        }
+        _ => return None,
+    };
+    let mut port = [0_u8; 2];
+    stream.read_exact(&mut port).await.ok()?;
+    Some((host, u16::from_be_bytes(port)))
 }
 
 struct LocalPty {
@@ -704,9 +875,29 @@ struct Worker {
     events: Sender<SshEvent>,
     sftp_sessions: Arc<Mutex<HashMap<u64, Arc<SftpSession>>>>,
     session: client::Handle<ClientHandler>,
+    _jump_session: Option<client::Handle<ClientHandler>>,
     terminal_writer: Option<ChannelWriteHalf<client::Msg>>,
     sftp: Option<Arc<SftpSession>>,
     home: String,
+    tunnels: HashMap<u64, TunnelRuntime>,
+    remote_forwards: Arc<Mutex<HashMap<u16, RemoteForwardTarget>>>,
+}
+
+enum TunnelRuntime {
+    Listener(tokio::task::JoinHandle<()>),
+    Remote { bind_address: String, port: u16 },
+}
+
+struct ForwardRequest {
+    target_host: String,
+    target_port: u16,
+    reply: tokio::sync::oneshot::Sender<Result<russh::ChannelStream<client::Msg>, String>>,
+}
+
+struct PreparedJump {
+    connection: JumpConnection,
+    host_key: String,
+    expected_host_key: Option<String>,
 }
 
 struct WorkerRequest {
@@ -715,6 +906,7 @@ struct WorkerRequest {
     host_key: String,
     expected_host_key: Option<String>,
     auth: SshAuthMaterial,
+    jump: Option<PreparedJump>,
     mode: SshMode,
     commands: tokio_mpsc::UnboundedReceiver<SshCommand>,
     events: Sender<SshEvent>,
@@ -728,6 +920,7 @@ async fn run_worker(request: WorkerRequest) {
         host_key,
         expected_host_key,
         auth,
+        jump,
         mode,
         mut commands,
         events,
@@ -735,11 +928,14 @@ async fn run_worker(request: WorkerRequest) {
     } = request;
     let host_id = host.id;
     let started = Instant::now();
+    let remote_forwards: Arc<Mutex<HashMap<u16, RemoteForwardTarget>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let handler = ClientHandler {
         tab_id,
         host_key,
         expected_host_key,
         event_tx: events.clone(),
+        remote_forwards: remote_forwards.clone(),
     };
     let config = Arc::new(client::Config {
         client_id: russh::SshId::Standard(std::borrow::Cow::Borrowed("SSH-2.0-RShell_0.1")),
@@ -750,17 +946,18 @@ async fn run_worker(request: WorkerRequest) {
         ..Default::default()
     });
 
-    let mut session = match client::connect(config, (host.ip.as_str(), host.port), handler).await {
-        Ok(session) => session,
-        Err(error) => {
-            let _ = events.send(SshEvent::ConnectFailed {
-                tab_id,
-                host_id,
-                message: format!("TCP/SSH handshake failed: {error}"),
-            });
-            return;
-        }
-    };
+    let (mut session, jump_session) =
+        match connect_session(config, &host, handler, jump, events.clone(), tab_id).await {
+            Ok(pair) => pair,
+            Err(message) => {
+                let _ = events.send(SshEvent::ConnectFailed {
+                    tab_id,
+                    host_id,
+                    message,
+                });
+                return;
+            }
+        };
 
     if let Err(error) = authenticate(&mut session, &host, auth).await {
         let _ = events.send(SshEvent::ConnectFailed {
@@ -784,9 +981,12 @@ async fn run_worker(request: WorkerRequest) {
         events: events.clone(),
         sftp_sessions,
         session,
+        _jump_session: jump_session,
         terminal_writer: None,
         sftp: None,
         home: "/".to_owned(),
+        tunnels: HashMap::new(),
+        remote_forwards,
     };
 
     let initial = match mode {
@@ -816,7 +1016,34 @@ async fn run_worker(request: WorkerRequest) {
         }
     }
 
-    while let Some(command) = commands.recv().await {
+    let (forward_tx, mut forward_rx) = tokio_mpsc::unbounded_channel::<ForwardRequest>();
+    loop {
+        let command = tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else { break };
+                command
+            }
+            Some(request) = forward_rx.recv() => {
+                match worker
+                    .session
+                    .channel_open_direct_tcpip(
+                        request.target_host,
+                        u32::from(request.target_port),
+                        "127.0.0.1",
+                        0,
+                    )
+                    .await
+                {
+                    Ok(channel) => {
+                        let _ = request.reply.send(Ok(channel.into_stream()));
+                    }
+                    Err(error) => {
+                        let _ = request.reply.send(Err(error.to_string()));
+                    }
+                }
+                continue;
+            }
+        };
         match command {
             SshCommand::Input(data) => {
                 if let Some(writer) = &worker.terminal_writer {
@@ -961,6 +1188,15 @@ async fn run_worker(request: WorkerRequest) {
                     }
                 }
             }
+            SshCommand::EnsureDirectory(path) => {
+                if let Err(error) = worker.ensure_directory(path.clone()).await {
+                    let _ = worker.events.send(SshEvent::Notice {
+                        tab_id,
+                        level: LogLevel::Error,
+                        message: error,
+                    });
+                }
+            }
             SshCommand::RenameEntry { old_path, new_path } => {
                 match worker
                     .rename_entry(old_path.clone(), new_path.clone())
@@ -1016,14 +1252,152 @@ async fn run_worker(request: WorkerRequest) {
                     });
                 }
             },
+            SshCommand::StartTunnel {
+                tunnel_id,
+                mode,
+                bind_address,
+                bind_port,
+                target_host,
+                target_port,
+            } => {
+                worker.stop_tunnel(tunnel_id).await;
+                if mode == TunnelMode::Remote {
+                    match worker
+                        .session
+                        .tcpip_forward(bind_address.clone(), u32::from(bind_port))
+                        .await
+                    {
+                        Ok(_) => {
+                            if let Ok(mut forwards) = worker.remote_forwards.lock() {
+                                forwards.insert(
+                                    bind_port,
+                                    RemoteForwardTarget {
+                                        local_host: target_host,
+                                        local_port: target_port,
+                                    },
+                                );
+                            }
+                            worker.tunnels.insert(
+                                tunnel_id,
+                                TunnelRuntime::Remote {
+                                    bind_address: bind_address.clone(),
+                                    port: bind_port,
+                                },
+                            );
+                            let _ = worker.events.send(SshEvent::TunnelStarted {
+                                tunnel_id,
+                                local: format!("{bind_address}:{bind_port}"),
+                            });
+                        }
+                        Err(error) => {
+                            let _ = worker.events.send(SshEvent::TunnelFailed {
+                                tunnel_id,
+                                message: format!(
+                                    "Could not request remote forward {bind_address}:{bind_port}: {error}"
+                                ),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                let bind = format!("{bind_address}:{bind_port}");
+                match tokio::net::TcpListener::bind(&bind).await {
+                    Ok(listener) => {
+                        let local = listener
+                            .local_addr()
+                            .map(|address| address.to_string())
+                            .unwrap_or_else(|_| bind.clone());
+                        let forward = forward_tx.clone();
+                        let target_host = target_host.clone();
+                        let dynamic = mode == TunnelMode::Dynamic;
+                        let handle = tokio::spawn(async move {
+                            loop {
+                                let Ok((mut stream, _)) = listener.accept().await else {
+                                    break;
+                                };
+                                let forward = forward.clone();
+                                let target_host = target_host.clone();
+                                tokio::spawn(async move {
+                                    let target = if dynamic {
+                                        let Some(target) = socks5_target(&mut stream).await else {
+                                            return;
+                                        };
+                                        target
+                                    } else {
+                                        (target_host, target_port)
+                                    };
+                                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                                    if forward
+                                        .send(ForwardRequest {
+                                            target_host: target.0,
+                                            target_port: target.1,
+                                            reply: reply_tx,
+                                        })
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                    match reply_rx.await {
+                                        Ok(Ok(mut channel)) => {
+                                            if dynamic {
+                                                let _ = stream
+                                                    .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                                                    .await;
+                                            }
+                                            let _ = tokio::io::copy_bidirectional(
+                                                &mut stream,
+                                                &mut channel,
+                                            )
+                                            .await;
+                                        }
+                                        _ => {
+                                            if dynamic {
+                                                let _ = stream
+                                                    .write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        worker
+                            .tunnels
+                            .insert(tunnel_id, TunnelRuntime::Listener(handle));
+                        let _ = worker
+                            .events
+                            .send(SshEvent::TunnelStarted { tunnel_id, local });
+                    }
+                    Err(error) => {
+                        let _ = worker.events.send(SshEvent::TunnelFailed {
+                            tunnel_id,
+                            message: format!("Could not bind {bind}: {error}"),
+                        });
+                    }
+                }
+            }
+            SshCommand::StopTunnel { tunnel_id } => {
+                worker.stop_tunnel(tunnel_id).await;
+                let _ = worker.events.send(SshEvent::TunnelStopped { tunnel_id });
+            }
             SshCommand::Disconnect => break,
         }
     }
 
+    for (_, runtime) in worker.tunnels.drain() {
+        if let TunnelRuntime::Listener(handle) = runtime {
+            handle.abort();
+        }
+    }
     let _ = worker
         .session
         .disconnect(Disconnect::ByApplication, "", "en")
         .await;
+    if let Some(jump_session) = &worker._jump_session {
+        let _ = jump_session
+            .disconnect(Disconnect::ByApplication, "", "en")
+            .await;
+    }
     let sftp_sessions = worker.sftp_sessions.clone();
     {
         if let Ok(mut sessions) = sftp_sessions.lock() {
@@ -1032,7 +1406,80 @@ async fn run_worker(request: WorkerRequest) {
     }
 }
 
+async fn connect_session(
+    config: Arc<client::Config>,
+    host: &Host,
+    handler: ClientHandler,
+    jump: Option<PreparedJump>,
+    events: Sender<SshEvent>,
+    tab_id: u64,
+) -> Result<
+    (
+        client::Handle<ClientHandler>,
+        Option<client::Handle<ClientHandler>>,
+    ),
+    String,
+> {
+    let Some(jump) = jump else {
+        let session = client::connect(config, (host.ip.as_str(), host.port), handler)
+            .await
+            .map_err(|error| format!("TCP/SSH handshake failed: {error}"))?;
+        return Ok((session, None));
+    };
+    let jump_name = jump.connection.host.name.clone();
+    let jump_handler = ClientHandler {
+        tab_id,
+        host_key: jump.host_key,
+        expected_host_key: jump.expected_host_key,
+        event_tx: events,
+        remote_forwards: Arc::new(Mutex::new(HashMap::new())),
+    };
+    let mut jump_session = client::connect(
+        config.clone(),
+        (jump.connection.host.ip.as_str(), jump.connection.host.port),
+        jump_handler,
+    )
+    .await
+    .map_err(|error| format!("Jump host {jump_name} handshake failed: {error}"))?;
+    authenticate(
+        &mut jump_session,
+        &jump.connection.host,
+        jump.connection.auth,
+    )
+    .await
+    .map_err(|error| format!("Jump host {jump_name}: {error}"))?;
+    let channel = jump_session
+        .channel_open_direct_tcpip(host.ip.clone(), u32::from(host.port), "127.0.0.1", 0)
+        .await
+        .map_err(|error| {
+            format!(
+                "Jump host {jump_name} could not reach {}: {error}",
+                host.address()
+            )
+        })?;
+    let session = client::connect_stream(config, channel.into_stream(), handler)
+        .await
+        .map_err(|error| format!("SSH handshake through jump host failed: {error}"))?;
+    Ok((session, Some(jump_session)))
+}
+
 impl Worker {
+    async fn stop_tunnel(&mut self, tunnel_id: u64) {
+        match self.tunnels.remove(&tunnel_id) {
+            Some(TunnelRuntime::Listener(handle)) => handle.abort(),
+            Some(TunnelRuntime::Remote { bind_address, port }) => {
+                let _ = self
+                    .session
+                    .cancel_tcpip_forward(bind_address, u32::from(port))
+                    .await;
+                if let Ok(mut forwards) = self.remote_forwards.lock() {
+                    forwards.remove(&port);
+                }
+            }
+            None => {}
+        }
+    }
+
     async fn detect_os(&self) -> Option<HostOs> {
         let unix = self
             .exec_output(
@@ -1270,6 +1717,26 @@ impl Worker {
         sftp.create_dir(path.clone())
             .await
             .map_err(|error| format!("Could not create folder {path}: {error}"))
+    }
+
+    async fn ensure_directory(&self, path: String) -> Result<(), String> {
+        let sftp = self
+            .sftp
+            .as_ref()
+            .ok_or_else(|| "SFTP channel is not available".to_owned())?;
+        if sftp.try_exists(path.clone()).await.unwrap_or(false) {
+            return Ok(());
+        }
+        match sftp.create_dir(path.clone()).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if sftp.try_exists(path.clone()).await.unwrap_or(false) {
+                    Ok(())
+                } else {
+                    Err(format!("Could not create folder {path}: {error}"))
+                }
+            }
+        }
     }
 
     async fn rename_entry(&self, old_path: String, new_path: String) -> Result<(), String> {
@@ -1732,7 +2199,10 @@ mod tests {
     use super::*;
     use crate::domain::{AuthKind, ConnectionBackend, HostStatus, KeySource};
 
-    struct EchoServer;
+    #[derive(Clone, Default)]
+    struct EchoServer {
+        session_channels: Arc<std::sync::Mutex<std::collections::HashSet<ChannelId>>>,
+    }
 
     impl server::Handler for EchoServer {
         type Error = russh::Error;
@@ -1747,10 +2217,13 @@ mod tests {
 
         async fn channel_open_session(
             &mut self,
-            _channel: Channel<Msg>,
+            channel: Channel<Msg>,
             reply: server::ChannelOpenHandle,
             _session: &mut ServerSession,
         ) -> Result<(), Self::Error> {
+            if let Ok(mut channels) = self.session_channels.lock() {
+                channels.insert(channel.id());
+            }
             reply.accept().await;
             Ok(())
         }
@@ -1786,7 +2259,38 @@ mod tests {
             data: &[u8],
             session: &mut ServerSession,
         ) -> Result<(), Self::Error> {
-            session.data(channel, data.to_vec())?;
+            let is_session_channel = self
+                .session_channels
+                .lock()
+                .map(|channels| channels.contains(&channel))
+                .unwrap_or(false);
+            if is_session_channel {
+                session.data(channel, data.to_vec())?;
+            }
+            Ok(())
+        }
+
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: Channel<Msg>,
+            host_to_connect: &str,
+            port_to_connect: u32,
+            _originator_address: &str,
+            _originator_port: u32,
+            reply: server::ChannelOpenHandle,
+            _session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            let host = host_to_connect.to_owned();
+            tokio::spawn(async move {
+                let Ok(mut stream) =
+                    tokio::net::TcpStream::connect((host.as_str(), port_to_connect as u16)).await
+                else {
+                    return;
+                };
+                let mut channel = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut channel).await;
+            });
             Ok(())
         }
     }
@@ -1798,7 +2302,7 @@ mod tests {
         let config = rudimentary_server_config();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let _ = server::run_stream(config, stream, EchoServer).await;
+            let _ = server::run_stream(config, stream, EchoServer::default()).await;
         });
 
         let mut manager = SshManager::new(HashMap::new());
@@ -1807,6 +2311,7 @@ mod tests {
                 1,
                 test_host(addr),
                 SshAuthMaterial::Password("secret".to_owned()),
+                None,
                 80,
                 24,
             )
@@ -1834,6 +2339,63 @@ mod tests {
             "terminal output was not forwarded"
         );
         manager.close_tab(1);
+    }
+
+    #[tokio::test]
+    async fn terminal_pipeline_connects_through_jump_host() {
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_config = rudimentary_server_config();
+        tokio::spawn(async move {
+            let (stream, _) = target_listener.accept().await.unwrap();
+            let _ = server::run_stream(target_config, stream, EchoServer::default()).await;
+        });
+
+        let jump_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jump_addr = jump_listener.local_addr().unwrap();
+        let jump_config = rudimentary_server_config();
+        tokio::spawn(async move {
+            let (stream, _) = jump_listener.accept().await.unwrap();
+            let _ = server::run_stream(jump_config, stream, EchoServer::default()).await;
+        });
+
+        let mut manager = SshManager::new(HashMap::new());
+        manager
+            .open_terminal(
+                2,
+                test_host(target_addr),
+                SshAuthMaterial::Password("secret".to_owned()),
+                Some(JumpConnection {
+                    host: test_host(jump_addr),
+                    auth: SshAuthMaterial::Password("secret".to_owned()),
+                }),
+                80,
+                24,
+            )
+            .unwrap();
+
+        let mut connected = false;
+        let mut output = Vec::new();
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            for event in manager.drain_events() {
+                match event {
+                    SshEvent::Connected { .. } => connected = true,
+                    SshEvent::TerminalData { data, .. } => output.extend(data),
+                    SshEvent::ConnectFailed { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+            if connected && String::from_utf8_lossy(&output).contains("welcome") {
+                break;
+            }
+        }
+        assert!(connected, "jump host SSH connection did not complete");
+        assert!(
+            String::from_utf8_lossy(&output).contains("welcome to rshell test"),
+            "terminal output was not forwarded through the jump host"
+        );
+        manager.close_tab(2);
     }
 
     #[derive(Default)]
@@ -1973,6 +2535,7 @@ mod tests {
                 2,
                 test_host(addr),
                 SshAuthMaterial::Password("secret".to_owned()),
+                None,
             )
             .unwrap();
 
@@ -2063,7 +2626,11 @@ mod tests {
             key_id: None,
             secret: "secret".to_owned(),
             gateway: String::new(),
+            jump_host_id: None,
             environment: String::new(),
+            note: String::new(),
+            startup_command: String::new(),
+            color: None,
             keep_alive: 0,
             backend: ConnectionBackend::Ssh,
             os: crate::domain::HostOs::Unknown,
