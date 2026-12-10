@@ -69,6 +69,34 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                         },
                     );
                 });
+                let cursor_rect = tab
+                    .terminal
+                    .with_screen(|screen| {
+                        (!screen.hide_cursor()).then(|| screen.cursor_position())
+                    })
+                    .flatten()
+                    .map(|(row, col)| {
+                        Rect::from_min_size(
+                            egui::pos2(
+                                screen_rect.left() + f32::from(col) * char_width,
+                                screen_rect.top() + f32::from(row) * line_height,
+                            ),
+                            Vec2::new(char_width.max(1.0), line_height),
+                        )
+                    })
+                    .unwrap_or(screen_rect);
+                let to_global = ui
+                    .ctx()
+                    .layer_transform_to_global(ui.layer_id())
+                    .unwrap_or_default();
+                ui.output_mut(|output| {
+                    output.ime = Some(egui::output::IMEOutput {
+                        purpose: egui::IMEPurpose::Normal,
+                        rect: to_global * screen_rect,
+                        cursor_rect: to_global * cursor_rect,
+                        should_interrupt_composition: false,
+                    });
+                });
                 let has_selection = tab.terminal_selection.is_some();
                 let typed_before_enter = tab.input.clone();
                 let (input, submitted_commands) = ui.input(|input| {
@@ -105,19 +133,43 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                 }
             }
 
-            if response.drag_started() {
-                if let Some(pointer) = response.interact_pointer_pos() {
+            let pointer = response.interact_pointer_pos();
+            let shift_held = ui.input(|input| input.modifiers.shift);
+            if response.triple_clicked() {
+                if let Some(pointer) = pointer {
+                    let (row, _) =
+                        pointer_cell(pointer, screen_rect, char_width, line_height, rows, cols);
+                    tab.terminal_selection = tab
+                        .terminal
+                        .with_screen(|screen| line_selection(screen, row))
+                        .flatten();
+                }
+            } else if response.double_clicked() {
+                if let Some(pointer) = pointer {
                     let (row, col) =
                         pointer_cell(pointer, screen_rect, char_width, line_height, rows, cols);
-                    tab.terminal_selection = Some(TerminalSelection {
-                        anchor_row: row,
-                        anchor_col: col,
-                        cursor_row: row,
-                        cursor_col: col,
-                    });
+                    tab.terminal_selection = tab
+                        .terminal
+                        .with_screen(|screen| word_selection(screen, row, col))
+                        .flatten();
+                }
+            } else if response.drag_started() {
+                if let Some(pointer) = pointer {
+                    let (row, col) =
+                        pointer_cell(pointer, screen_rect, char_width, line_height, rows, cols);
+                    if shift_held {
+                        extend_selection(tab, row, col);
+                    } else {
+                        tab.terminal_selection = Some(TerminalSelection {
+                            anchor_row: row,
+                            anchor_col: col,
+                            cursor_row: row,
+                            cursor_col: col,
+                        });
+                    }
                 }
             } else if response.dragged() || response.drag_stopped() {
-                if let Some(pointer) = response.interact_pointer_pos() {
+                if let Some(pointer) = pointer {
                     let (row, col) =
                         pointer_cell(pointer, screen_rect, char_width, line_height, rows, cols);
                     if let Some(selection) = &mut tab.terminal_selection {
@@ -126,7 +178,15 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                     }
                 }
             } else if response.clicked() {
-                tab.terminal_selection = None;
+                if shift_held {
+                    if let Some(pointer) = pointer {
+                        let (row, col) =
+                            pointer_cell(pointer, screen_rect, char_width, line_height, rows, cols);
+                        extend_selection(tab, row, col);
+                    }
+                } else {
+                    tab.terminal_selection = None;
+                }
             }
 
             let copy_label = app.t("copy");
@@ -410,6 +470,94 @@ fn pointer_cell(
     (row, col)
 }
 
+fn extend_selection(tab: &mut SessionTab, row: u16, col: u16) {
+    match &mut tab.terminal_selection {
+        Some(selection) => {
+            selection.cursor_row = row;
+            selection.cursor_col = col;
+        }
+        None => {
+            tab.terminal_selection = Some(TerminalSelection {
+                anchor_row: row,
+                anchor_col: col,
+                cursor_row: row,
+                cursor_col: col,
+            });
+        }
+    }
+}
+
+fn word_selection(screen: &vt100::Screen, row: u16, col: u16) -> Option<TerminalSelection> {
+    let (_, cols) = screen.size();
+    if cols == 0 || !cell_is_word(screen, row, col) {
+        return None;
+    }
+    let col = col.min(cols - 1);
+    let mut start = col;
+    while start > 0 && cell_is_word(screen, row, start - 1) {
+        start -= 1;
+    }
+    while start < col
+        && screen
+            .cell(row, start)
+            .is_some_and(|cell| cell.is_wide_continuation())
+    {
+        start += 1;
+    }
+    let mut end = col;
+    while end + 1 < cols && cell_is_word(screen, row, end + 1) {
+        end += 1;
+    }
+    Some(TerminalSelection {
+        anchor_row: row,
+        anchor_col: start,
+        cursor_row: row,
+        cursor_col: end,
+    })
+}
+
+fn line_selection(screen: &vt100::Screen, row: u16) -> Option<TerminalSelection> {
+    let (_, cols) = screen.size();
+    if cols == 0 {
+        return None;
+    }
+    Some(TerminalSelection {
+        anchor_row: row,
+        anchor_col: 0,
+        cursor_row: row,
+        cursor_col: cols - 1,
+    })
+}
+
+fn cell_is_word(screen: &vt100::Screen, row: u16, col: u16) -> bool {
+    let Some(cell) = screen.cell(row, col) else {
+        return false;
+    };
+    if cell.is_wide_continuation() {
+        return col > 0 && cell_is_word(screen, row, col - 1);
+    }
+    cell.contents().chars().next().is_some_and(is_word_char)
+}
+
+fn is_word_char(character: char) -> bool {
+    !character.is_whitespace()
+        && !matches!(
+            character,
+            '(' | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '"'
+                | '\''
+                | ','
+                | ';'
+                | '<'
+                | '>'
+                | '|'
+        )
+}
+
 #[derive(Default)]
 struct TerminalInput {
     bytes: Vec<u8>,
@@ -436,6 +584,9 @@ fn collect_terminal_input(
                 }
             }
             egui::Event::Paste(text) => input.bytes.extend_from_slice(&paste_bytes(text)),
+            egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                input.bytes.extend_from_slice(text.as_bytes());
+            }
             egui::Event::Text(text) => input.bytes.extend_from_slice(text.as_bytes()),
             egui::Event::Key {
                 key,
@@ -486,6 +637,9 @@ fn track_terminal_input(events: &[egui::Event], line: &mut String) -> Vec<Tracke
         match event {
             egui::Event::Text(text) if !has_paste_event => {
                 append_command_text(line, text, &mut submitted);
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                append_command_text(line, &text, &mut submitted);
             }
             egui::Event::Paste(text) => append_command_text(line, text, &mut submitted),
             egui::Event::Key {
@@ -822,6 +976,75 @@ mod tests {
             terminal_color(vt100::Color::Idx(255), palette, false),
             Color32::from_rgb(238, 238, 238)
         );
+    }
+
+    #[test]
+    fn ime_commit_text_is_sent_to_the_session() {
+        let input = collect_terminal_input(
+            &[egui::Event::Ime(egui::ImeEvent::Commit("你好".to_owned()))],
+            false,
+            false,
+        );
+
+        assert_eq!(input.bytes, "你好".as_bytes());
+    }
+
+    #[test]
+    fn ime_preedit_is_not_sent_before_commit() {
+        let input = collect_terminal_input(
+            &[egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "nihao".to_owned(),
+                active_range_chars: None,
+            })],
+            false,
+            false,
+        );
+
+        assert!(input.bytes.is_empty());
+    }
+
+    #[test]
+    fn tracks_commands_committed_through_ime() {
+        let mut line = String::new();
+        let submitted = track_terminal_input(
+            &[
+                egui::Event::Ime(egui::ImeEvent::Commit("你好".to_owned())),
+                key_event(egui::Key::Enter, egui::Modifiers::default()),
+            ],
+            &mut line,
+        );
+
+        assert_eq!(submitted[0].text, "你好");
+        assert!(line.is_empty());
+    }
+
+    #[test]
+    fn double_click_selects_the_word_under_the_cursor() {
+        let mut parser = vt100::Parser::new(4, 40, 0);
+        parser.process(b"echo /var/log/nginx/access.log");
+        let selection = word_selection(parser.screen(), 0, 10).unwrap();
+
+        assert_eq!(
+            selection_text(parser.screen(), selection),
+            "/var/log/nginx/access.log"
+        );
+    }
+
+    #[test]
+    fn double_click_on_whitespace_selects_nothing() {
+        let mut parser = vt100::Parser::new(4, 40, 0);
+        parser.process(b"echo  value");
+
+        assert!(word_selection(parser.screen(), 0, 5).is_none());
+    }
+
+    #[test]
+    fn triple_click_selects_the_whole_line() {
+        let mut parser = vt100::Parser::new(4, 40, 0);
+        parser.process(b"top -b -n 1");
+        let selection = line_selection(parser.screen(), 0).unwrap();
+
+        assert_eq!(selection_text(parser.screen(), selection), "top -b -n 1");
     }
 
     #[test]

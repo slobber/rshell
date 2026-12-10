@@ -202,6 +202,28 @@ impl ShellCoreApp {
         }
     }
 
+    pub fn activate_focused_tab(&mut self, index: usize) {
+        let Some(pane) = self.workspace.focused() else {
+            return;
+        };
+        let Some(tab_id) = pane.tabs.get(index).map(|tab| tab.id) else {
+            return;
+        };
+        self.activate_tab(tab_id);
+    }
+
+    pub fn cycle_focused_tab(&mut self, delta: isize) {
+        let Some(pane) = self.workspace.focused() else {
+            return;
+        };
+        let len = pane.tabs.len();
+        if len == 0 {
+            return;
+        }
+        let next = (pane.active as isize + delta).rem_euclid(len as isize) as usize;
+        self.activate_focused_tab(next);
+    }
+
     pub fn new_terminal_tab_for_host(&mut self, host_id: u64) {
         if find_host(&self.hosts, host_id).is_none() {
             return;

@@ -95,6 +95,37 @@ impl ShellCoreApp {
                 return;
             }
         }
+        if !dialog_open {
+            let ctrl_shift = Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            };
+            if ctx.input_mut(|input| input.consume_key(ctrl_shift, Key::Tab)) {
+                self.cycle_focused_tab(-1);
+            } else if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Tab)) {
+                self.cycle_focused_tab(1);
+            }
+            for (index, key) in [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+                Key::Num9,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if ctx.input_mut(|input| input.consume_key(Modifiers::ALT, key)) {
+                    self.activate_focused_tab(index);
+                    break;
+                }
+            }
+        }
         // Escape is left in the event stream when no dialog is open so the
         // terminal and RDP surfaces can forward it to the remote session.
         if ctx.egui_wants_keyboard_input() {

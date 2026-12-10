@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::{find_host, flatten_hosts};
 use crate::ui::text_input::TextInput;
 
 #[derive(Clone, Copy)]
@@ -16,6 +17,7 @@ enum PaletteAction {
     Transfers,
     Tunnels,
     Lock,
+    OpenHost(u64),
 }
 
 pub(super) fn command_palette(
@@ -95,14 +97,32 @@ pub(super) fn command_palette(
         ),
     ];
     let query = app.command_palette_query.to_ascii_lowercase();
-    let mut filtered = commands
-        .into_iter()
-        .filter(|(label, description, _)| {
-            query.is_empty()
-                || label.to_ascii_lowercase().contains(&query)
-                || description.to_ascii_lowercase().contains(&query)
-        })
-        .collect::<Vec<_>>();
+    let mut filtered = Vec::new();
+    if !query.is_empty() {
+        let mut hosts = Vec::new();
+        flatten_hosts(&app.hosts, "", &mut hosts);
+        for (id, label) in hosts {
+            let address = find_host(&app.hosts, id)
+                .map(|host| host.address())
+                .unwrap_or_default();
+            let searchable = format!("{label} {address}").to_ascii_lowercase();
+            if searchable.contains(&query) {
+                filtered.push((label, address, PaletteAction::OpenHost(id)));
+            }
+        }
+    }
+    filtered.extend(
+        commands
+            .into_iter()
+            .filter(|(label, description, _)| {
+                query.is_empty()
+                    || label.to_ascii_lowercase().contains(&query)
+                    || description.to_ascii_lowercase().contains(&query)
+            })
+            .map(|(label, description, action)| {
+                (label.to_owned(), description.to_owned(), action)
+            }),
+    );
 
     egui::Window::new("Command Palette")
         .open(&mut open)
@@ -187,6 +207,7 @@ pub(super) fn command_palette(
                 app.settings.console_collapsed = false;
             }
             PaletteAction::Lock => app.lock_now(),
+            PaletteAction::OpenHost(host_id) => app.open_or_focus_host(host_id),
         }
     }
 }
