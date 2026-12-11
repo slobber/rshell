@@ -22,7 +22,7 @@ use std::time::Instant;
 use crate::config::AppConfig;
 use crate::domain::{
     AppSettings, Axis, HostFolder, LogEntry, RememberDuration, ThemeMode, TransferTask, Tunnel,
-    Workspace,
+    TunnelProfile, Workspace,
 };
 use crate::fonts::FontCatalog;
 use crate::rdp::RdpManager;
@@ -34,7 +34,7 @@ use crate::ui;
 pub use state::{
     AppLock, ChmodDialog, CommandHistoryDialog, ConsoleTab, DropTarget, EditorDialog, FolderDraft,
     FontCache, HashAlgorithm, HashDialog, HostDraft, HostTreeDrag, LogSelection, SecurityAction,
-    SftpFileDialog, SftpFileOperation, SidebarTab, TabDrag, TreeItem, TreeRename,
+    SettingsSection, SftpFileDialog, SftpFileOperation, SidebarTab, TabDrag, TreeItem, TreeRename,
 };
 
 pub struct ShellCoreApp {
@@ -72,6 +72,9 @@ pub struct ShellCoreApp {
     pub tunnels: Vec<Tunnel>,
     pub tunnel_mode: TunnelMode,
     pub next_tunnel_id: u64,
+    pub tunnel_profiles: Vec<TunnelProfile>,
+    pub next_tunnel_profile_id: u64,
+    pub tunnel_auto_start: bool,
     pub tunnel_bind_address: String,
     pub tunnel_bind_port: String,
     pub tunnel_target_host: String,
@@ -98,6 +101,7 @@ pub struct ShellCoreApp {
     pub command_history: Option<CommandHistoryDialog>,
     pub pending_command_history: Vec<(u64, String)>,
     pub settings_open: bool,
+    pub settings_section: SettingsSection,
     pub shortcut_capture: Option<crate::domain::ShortcutAction>,
     pub keyring_open: bool,
     pub snippets_open: bool,

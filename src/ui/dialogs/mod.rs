@@ -14,7 +14,7 @@ use eframe::egui::{
     Margin, RichText, ScrollArea, Stroke, Ui, Vec2,
 };
 
-use crate::app::{AppLock, ConsoleTab, SecurityAction, ShellCoreApp};
+use crate::app::{AppLock, ConsoleTab, SecurityAction, SettingsSection, ShellCoreApp};
 use crate::domain::{flatten_folders, Axis, ConnectionBackend, RememberDuration, ThemeMode};
 use crate::i18n::{tr, Language};
 use crate::icons::Icon;

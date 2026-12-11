@@ -24,6 +24,7 @@ mod keys;
 mod known_hosts;
 mod recent;
 mod session_logs;
+mod tunnels;
 
 pub use history::{CommandHistoryEntry, CommandHistoryRecord};
 pub use session_logs::{
@@ -155,6 +156,18 @@ impl Persistence {
                     host_id INTEGER PRIMARY KEY,
                     opened_at INTEGER NOT NULL
                  );
+                 CREATE TABLE IF NOT EXISTS tunnel_profiles (
+                    id INTEGER PRIMARY KEY,
+                    host_id INTEGER NOT NULL,
+                    mode TEXT NOT NULL,
+                    bind_address TEXT NOT NULL,
+                    bind_port INTEGER NOT NULL,
+                    target_host TEXT NOT NULL DEFAULT '',
+                    target_port INTEGER NOT NULL DEFAULT 0,
+                    auto_start INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_tunnel_profiles_host
+                    ON tunnel_profiles(host_id);
                  CREATE INDEX IF NOT EXISTS idx_recent_hosts_opened
                     ON recent_hosts(opened_at);
                  CREATE TABLE IF NOT EXISTS app_settings (
@@ -329,6 +342,7 @@ mod tests {
     use super::*;
     use crate::domain::{
         AuthKind, ConnectionBackend, Host, HostFolder, HostStatus, KeySource, RdpConnectionMode,
+        TunnelKind, TunnelProfile,
     };
     use crate::security::DataCipher;
 
@@ -466,6 +480,53 @@ mod tests {
         assert!(!String::from_utf8_lossy(&bytes).contains("secret-key-material"));
         persistence.delete_saved_key(id).unwrap();
         assert!(persistence.list_saved_keys().unwrap().is_empty());
+        drop(persistence);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn tunnel_profiles_round_trip_and_cleanup_by_host() {
+        let unique = format!(
+            "rshell-tunnel-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let path = std::env::temp_dir().join(unique).join("test.db");
+        let mut persistence = Persistence::open(&path).unwrap();
+        persistence
+            .save_tunnel_profile(&TunnelProfile {
+                id: 3,
+                host_id: 7,
+                kind: TunnelKind::Dynamic,
+                bind_address: "127.0.0.1".to_owned(),
+                bind_port: 1080,
+                target_host: String::new(),
+                target_port: 0,
+                auto_start: true,
+            })
+            .unwrap();
+        persistence
+            .save_tunnel_profile(&TunnelProfile {
+                id: 4,
+                host_id: 7,
+                kind: TunnelKind::Local,
+                bind_address: "127.0.0.1".to_owned(),
+                bind_port: 8080,
+                target_host: "10.0.0.2".to_owned(),
+                target_port: 80,
+                auto_start: false,
+            })
+            .unwrap();
+
+        let profiles = persistence.load_tunnel_profiles().unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].kind, TunnelKind::Dynamic);
+        assert!(profiles[0].auto_start);
+        assert_eq!(profiles[1].display_name(), "L 127.0.0.1:8080 → 10.0.0.2:80");
+
+        persistence.delete_tunnel_profile(4).unwrap();
+        persistence.delete_tunnel_profiles_for_host(7).unwrap();
+        assert!(persistence.load_tunnel_profiles().unwrap().is_empty());
         drop(persistence);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

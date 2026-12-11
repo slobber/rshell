@@ -94,11 +94,77 @@ pub enum TunnelState {
     Stopped,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunnelKind {
+    Local,
+    Remote,
+    Dynamic,
+}
+
+impl TunnelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::Dynamic => "dynamic",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "remote" => Self::Remote,
+            "dynamic" => Self::Dynamic,
+            _ => Self::Local,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "L",
+            Self::Remote => "R",
+            Self::Dynamic => "D",
+        }
+    }
+
+    pub fn is_dynamic(self) -> bool {
+        matches!(self, Self::Dynamic)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TunnelProfile {
+    pub id: u64,
+    pub host_id: u64,
+    pub kind: TunnelKind,
+    pub bind_address: String,
+    pub bind_port: u16,
+    pub target_host: String,
+    pub target_port: u16,
+    pub auto_start: bool,
+}
+
+impl TunnelProfile {
+    pub fn display_name(&self) -> String {
+        let remote = if self.kind.is_dynamic() {
+            "SOCKS5".to_owned()
+        } else {
+            format!("{}:{}", self.target_host, self.target_port)
+        };
+        format!(
+            "{} {}:{} → {remote}",
+            self.kind.label(),
+            self.bind_address,
+            self.bind_port
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Tunnel {
     pub id: u64,
     pub tab_id: u64,
     pub host_id: u64,
+    pub profile_id: Option<u64>,
     pub name: String,
     pub kind: String,
     pub local: String,

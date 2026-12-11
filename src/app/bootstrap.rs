@@ -14,7 +14,7 @@ use crate::storage::SecurityRecord;
 use crate::theme::{apply_ui_font_size, install_theme};
 
 use super::persistence::apply_settings_map;
-use super::{AppLock, ConsoleTab, FontCache, ShellCoreApp, SidebarTab};
+use super::{AppLock, ConsoleTab, FontCache, SettingsSection, ShellCoreApp, SidebarTab};
 
 impl ShellCoreApp {
     pub fn new(cc: &eframe::CreationContext<'_>, config: AppConfig) -> Self {
@@ -42,6 +42,16 @@ impl ShellCoreApp {
             .as_ref()
             .and_then(|storage| storage.load_known_host_keys().ok())
             .unwrap_or_default();
+        let tunnel_profiles = persistence
+            .as_ref()
+            .and_then(|storage| storage.load_tunnel_profiles().ok())
+            .unwrap_or_default();
+        let next_tunnel_profile_id = tunnel_profiles
+            .iter()
+            .map(|profile| profile.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
 
         if settings.ui_font.is_empty() {
             settings.ui_font = fonts.default_ui_font();
@@ -93,6 +103,9 @@ impl ShellCoreApp {
             tunnels: Vec::new(),
             tunnel_mode: crate::ssh::TunnelMode::Local,
             next_tunnel_id: 1,
+            tunnel_profiles,
+            next_tunnel_profile_id,
+            tunnel_auto_start: false,
             tunnel_bind_address: "127.0.0.1".to_owned(),
             tunnel_bind_port: "8080".to_owned(),
             tunnel_target_host: "127.0.0.1".to_owned(),
@@ -122,6 +135,7 @@ impl ShellCoreApp {
             command_history: None,
             pending_command_history: Vec::new(),
             settings_open: false,
+            settings_section: SettingsSection::Appearance,
             shortcut_capture: None,
             keyring_open: false,
             snippets_open: false,

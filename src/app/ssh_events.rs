@@ -104,6 +104,7 @@ impl ShellCoreApp {
                         _ => format!("SSH authenticated to {address} in {latency_ms} ms."),
                     };
                     self.log(LogLevel::Success, message);
+                    self.start_auto_tunnels(host_id);
                 }
                 SshEvent::ConnectFailed {
                     tab_id,

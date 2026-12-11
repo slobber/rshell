@@ -12,6 +12,60 @@ pub enum SidebarTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsSection {
+    Appearance,
+    Terminal,
+    Shortcuts,
+    Sessions,
+    System,
+    Security,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 6] = [
+        Self::Appearance,
+        Self::Terminal,
+        Self::Shortcuts,
+        Self::Sessions,
+        Self::System,
+        Self::Security,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::Terminal => "terminal",
+            Self::Shortcuts => "shortcuts",
+            Self::Sessions => "sessions",
+            Self::System => "system",
+            Self::Security => "security",
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::Terminal => "terminal",
+            Self::Shortcuts => "shortcuts",
+            Self::Sessions => "settings_sessions",
+            Self::System => "settings_system",
+            Self::Security => "settings_security",
+        }
+    }
+
+    pub fn description_key(self) -> &'static str {
+        match self {
+            Self::Appearance => "settings_appearance_desc",
+            Self::Terminal => "settings_terminal_desc",
+            Self::Shortcuts => "settings_shortcuts_desc",
+            Self::Sessions => "settings_sessions_desc",
+            Self::System => "settings_system_desc",
+            Self::Security => "settings_security_desc",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleTab {
     Logs,
     Transfers,

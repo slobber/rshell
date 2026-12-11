@@ -5,10 +5,11 @@ use crate::ui::text_input::TextInput;
 use std::time::{Duration, Instant};
 
 const CONFIG_COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
-const SETTINGS_WIDTH: f32 = 760.0;
+const SETTINGS_WIDTH: f32 = 880.0;
 const SETTINGS_HEIGHT: f32 = 760.0;
-const SETTINGS_CONTENT_HEIGHT: f32 = 640.0;
-const SETTINGS_LABEL_WIDTH: f32 = 160.0;
+const SETTINGS_CONTENT_HEIGHT: f32 = 650.0;
+const SETTINGS_NAV_WIDTH: f32 = 158.0;
+const SETTINGS_LABEL_WIDTH: f32 = 146.0;
 const SETTINGS_ROW_HEIGHT: f32 = 36.0;
 const SETTINGS_CARD_MARGIN: f32 = 12.0;
 
@@ -51,18 +52,76 @@ pub(super) fn settings_window(
         true,
         palette,
         |ui| {
-            ScrollArea::vertical()
-                .id_salt("settings_single_page_scroll")
-                .max_height(SETTINGS_CONTENT_HEIGHT)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    appearance_settings(ui, app, palette, lang, &mut changes);
-                    terminal_settings(ui, app, palette, lang, &mut changes);
-                    shortcut_settings(ui, app, palette, lang, &mut changes);
-                    highlight_settings(ui, app, palette, lang, &mut changes);
-                    history_system_settings(ui, app, palette, lang, &mut changes);
-                    security_settings(ui, app, ctx, palette, lang, &mut changes);
-                });
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(SETTINGS_NAV_WIDTH, SETTINGS_CONTENT_HEIGHT),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(SETTINGS_NAV_WIDTH);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for section in SettingsSection::ALL {
+                            if settings_nav_item(
+                                ui,
+                                palette,
+                                lang,
+                                section,
+                                app.settings_section == section,
+                            ) {
+                                app.settings_section = section;
+                                app.shortcut_capture = None;
+                            }
+                        }
+                    },
+                );
+                ui.add_space(12.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), SETTINGS_CONTENT_HEIGHT),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(ui.available_width());
+                        let section = app.settings_section;
+                        ScrollArea::vertical()
+                            .id_salt(("settings_scroll", section.key()))
+                            .max_height(SETTINGS_CONTENT_HEIGHT)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(tr(lang, section.label_key()))
+                                        .size(18.0)
+                                        .color(palette.text),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(tr(lang, section.description_key()))
+                                        .size(12.0)
+                                        .color(palette.muted),
+                                );
+                                ui.add_space(12.0);
+                                match section {
+                                    SettingsSection::Appearance => {
+                                        appearance_settings(ui, app, palette, lang, &mut changes);
+                                    }
+                                    SettingsSection::Terminal => {
+                                        terminal_settings(ui, app, palette, lang, &mut changes);
+                                    }
+                                    SettingsSection::Shortcuts => {
+                                        shortcut_settings(ui, app, palette, lang, &mut changes);
+                                    }
+                                    SettingsSection::Sessions => {
+                                        session_settings(ui, app, palette, lang, &mut changes);
+                                    }
+                                    SettingsSection::System => {
+                                        system_settings(ui, app, ctx, palette, lang, &mut changes);
+                                    }
+                                    SettingsSection::Security => {
+                                        security_settings(ui, app, palette, lang, &mut changes);
+                                    }
+                                }
+                            });
+                    },
+                );
+            });
         },
     );
 
@@ -105,6 +164,50 @@ pub(super) fn settings_window(
     }
 }
 
+fn settings_nav_item(
+    ui: &mut Ui,
+    palette: Palette,
+    lang: Language,
+    section: SettingsSection,
+    selected: bool,
+) -> bool {
+    let icon = match section {
+        SettingsSection::Appearance => Icon::Sun,
+        SettingsSection::Terminal => Icon::Terminal,
+        SettingsSection::Shortcuts => Icon::Keyboard,
+        SettingsSection::Sessions => Icon::Clock,
+        SettingsSection::System => Icon::Settings,
+        SettingsSection::Security => Icon::ShieldLock,
+    };
+    let tint = if selected {
+        palette.accent
+    } else {
+        palette.muted
+    };
+    let mut button = egui::Button::image_and_text(
+        egui::Image::new(icon.source())
+            .fit_to_exact_size(Vec2::splat(16.0))
+            .tint(tint),
+        RichText::new(tr(lang, section.label_key()))
+            .size(13.0)
+            .color(if selected {
+                palette.accent
+            } else {
+                palette.text_soft
+            }),
+    );
+    if selected {
+        button = button
+            .fill(palette.accent_soft)
+            .stroke(Stroke::new(1.0, palette.accent));
+    }
+    ui.add_sized(
+        [ui.available_width(), 36.0],
+        button.corner_radius(CornerRadius::same(4)),
+    )
+    .clicked()
+}
+
 fn appearance_settings(
     ui: &mut Ui,
     app: &mut ShellCoreApp,
@@ -112,7 +215,7 @@ fn appearance_settings(
     lang: Language,
     changes: &mut SettingsChanges,
 ) {
-    settings_section(ui, palette, tr(lang, "appearance"), |ui| {
+    settings_card(ui, palette, |ui| {
         settings_row(ui, palette, tr(lang, "theme"), |ui| {
             let choice_width =
                 ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(100.0);
@@ -213,7 +316,7 @@ fn terminal_settings(
     lang: Language,
     changes: &mut SettingsChanges,
 ) {
-    settings_section(ui, palette, tr(lang, "terminal"), |ui| {
+    settings_card(ui, palette, |ui| {
         let previous_terminal_font = app.settings.terminal_font.clone();
         settings_row(ui, palette, tr(lang, "terminal_font"), |ui| {
             font_picker(
@@ -296,7 +399,7 @@ fn terminal_settings(
                     }
                 });
         });
-        if settings_checkbox_row(
+        if settings_toggle_row(
             ui,
             palette,
             tr(lang, "auto_scroll"),
@@ -305,7 +408,10 @@ fn terminal_settings(
         ) {
             changes.terminal_settings_changed = true;
         }
-        if settings_checkbox_row(
+    });
+
+    settings_group(ui, palette, tr(lang, "interaction"), |ui| {
+        if settings_toggle_row(
             ui,
             palette,
             tr(lang, "copy_on_select"),
@@ -314,7 +420,7 @@ fn terminal_settings(
         ) {
             changes.terminal_settings_changed = true;
         }
-        if settings_checkbox_row(
+        if settings_toggle_row(
             ui,
             palette,
             tr(lang, "middle_click_paste"),
@@ -323,35 +429,47 @@ fn terminal_settings(
         ) {
             changes.terminal_settings_changed = true;
         }
-        if settings_checkbox_row(
-            ui,
-            palette,
-            tr(lang, "session_logging"),
-            &mut app.settings.session_logging,
-            false,
-        ) {
-            changes.terminal_settings_changed = true;
-            app.sync_session_logging();
+    });
+
+    settings_group(ui, palette, tr(lang, "highlight_rules"), |ui| {
+        let mut changed = false;
+        let mut remove = None;
+        for (index, rule) in app.settings.highlight_rules.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let input = TextInput::singleline(&mut rule.keyword)
+                    .desired_width(240.0)
+                    .hint_text(tr(lang, "highlight_keyword_hint"))
+                    .show(ui, palette, lang);
+                if input.changed() {
+                    changed = true;
+                }
+                if ui.color_edit_button_srgb(&mut rule.color).changed() {
+                    changed = true;
+                }
+                if icon_button(ui, palette, Icon::X, 12.0, tr(lang, "delete"), false).clicked() {
+                    remove = Some(index);
+                }
+            });
         }
-        settings_row(ui, palette, tr(lang, "log_folder"), |ui| {
-            if secondary_button(ui, palette, tr(lang, "open_log_folder")).clicked() {
-                let _ = crate::session_log::open_directory(app.session_log.directory());
-            }
-        });
-        settings_note(ui, palette, tr(lang, "session_logging_hint"));
-        if settings_checkbox_row(
-            ui,
-            palette,
-            tr(lang, "auto_reconnect"),
-            &mut app.settings.auto_reconnect,
-            false,
-        ) {
-            changes.terminal_settings_changed = true;
-            if !app.settings.auto_reconnect {
-                app.cancel_all_reconnects();
-            }
+        if let Some(index) = remove {
+            app.settings.highlight_rules.remove(index);
+            changed = true;
         }
-        settings_note(ui, palette, tr(lang, "auto_reconnect_hint"));
+        if app.settings.highlight_rules.len() < 50
+            && secondary_button(ui, palette, tr(lang, "add_highlight_rule")).clicked()
+        {
+            app.settings
+                .highlight_rules
+                .push(crate::domain::HighlightRule {
+                    keyword: String::new(),
+                    color: [255, 196, 0],
+                });
+            changed = true;
+        }
+        settings_note(ui, palette, tr(lang, "highlight_hint"));
+        if changed {
+            changes.terminal_settings_changed = true;
+        }
     });
 }
 
@@ -362,7 +480,7 @@ fn shortcut_settings(
     lang: Language,
     changes: &mut SettingsChanges,
 ) {
-    settings_section(ui, palette, tr(lang, "shortcuts"), |ui| {
+    settings_card(ui, palette, |ui| {
         for action in crate::domain::ShortcutAction::ALL {
             let capturing = app.shortcut_capture == Some(action);
             settings_row(ui, palette, tr(lang, action.label_key()), |ui| {
@@ -406,72 +524,58 @@ fn shortcut_settings(
                 }
             });
         }
+        settings_note(ui, palette, tr(lang, "shortcuts_hint"));
         if secondary_button(ui, palette, tr(lang, "shortcuts_reset")).clicked() {
             app.settings.shortcuts = crate::domain::ShortcutBindings::default();
             app.shortcut_capture = None;
             changes.shortcuts_changed = true;
         }
-        settings_note(ui, palette, tr(lang, "shortcuts_hint"));
     });
 }
 
-fn highlight_settings(
+fn session_settings(
     ui: &mut Ui,
     app: &mut ShellCoreApp,
     palette: Palette,
     lang: Language,
     changes: &mut SettingsChanges,
 ) {
-    settings_section(ui, palette, tr(lang, "highlight_rules"), |ui| {
-        let mut changed = false;
-        let mut remove = None;
-        for (index, rule) in app.settings.highlight_rules.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                let input = TextInput::singleline(&mut rule.keyword)
-                    .desired_width(240.0)
-                    .hint_text(tr(lang, "highlight_keyword_hint"))
-                    .show(ui, palette, lang);
-                if input.changed() {
-                    changed = true;
-                }
-                if ui.color_edit_button_srgb(&mut rule.color).changed() {
-                    changed = true;
-                }
-                if icon_button(ui, palette, Icon::X, 12.0, tr(lang, "delete"), false).clicked() {
-                    remove = Some(index);
-                }
-            });
-        }
-        if let Some(index) = remove {
-            app.settings.highlight_rules.remove(index);
-            changed = true;
-        }
-        if app.settings.highlight_rules.len() < 50
-            && secondary_button(ui, palette, tr(lang, "add_highlight_rule")).clicked()
-        {
-            app.settings
-                .highlight_rules
-                .push(crate::domain::HighlightRule {
-                    keyword: String::new(),
-                    color: [255, 196, 0],
-                });
-            changed = true;
-        }
-        settings_note(ui, palette, tr(lang, "highlight_hint"));
-        if changed {
+    settings_group(ui, palette, tr(lang, "session_logging_group"), |ui| {
+        if settings_toggle_row(
+            ui,
+            palette,
+            tr(lang, "session_logging"),
+            &mut app.settings.session_logging,
+            true,
+        ) {
             changes.terminal_settings_changed = true;
+            app.sync_session_logging();
         }
+        settings_row(ui, palette, tr(lang, "log_folder"), |ui| {
+            if secondary_button(ui, palette, tr(lang, "open_log_folder")).clicked() {
+                let _ = crate::session_log::open_directory(app.session_log.directory());
+            }
+        });
+        settings_note(ui, palette, tr(lang, "session_logging_hint"));
     });
-}
 
-fn history_system_settings(
-    ui: &mut Ui,
-    app: &mut ShellCoreApp,
-    palette: Palette,
-    lang: Language,
-    changes: &mut SettingsChanges,
-) {
-    settings_section(ui, palette, tr(lang, "command_history"), |ui| {
+    settings_group(ui, palette, tr(lang, "auto_reconnect"), |ui| {
+        if settings_toggle_row(
+            ui,
+            palette,
+            tr(lang, "auto_reconnect"),
+            &mut app.settings.auto_reconnect,
+            true,
+        ) {
+            changes.terminal_settings_changed = true;
+            if !app.settings.auto_reconnect {
+                app.cancel_all_reconnects();
+            }
+        }
+        settings_note(ui, palette, tr(lang, "auto_reconnect_hint"));
+    });
+
+    settings_group(ui, palette, tr(lang, "command_history"), |ui| {
         settings_row(ui, palette, tr(lang, "command_history_limit"), |ui| {
             let mut limit = app.settings.command_history_limit as i32;
             if ui
@@ -494,26 +598,9 @@ fn history_system_settings(
         });
         settings_note(ui, palette, tr(lang, "command_history_hint"));
     });
-
-    settings_section(ui, palette, tr(lang, "system_integration"), |ui| {
-        settings_checkbox_row(
-            ui,
-            palette,
-            tr(lang, "taskbar_progress"),
-            &mut app.settings.taskbar_progress,
-            false,
-        );
-        settings_checkbox_row(
-            ui,
-            palette,
-            tr(lang, "taskbar_attention"),
-            &mut app.settings.taskbar_attention,
-            false,
-        );
-    });
 }
 
-fn security_settings(
+fn system_settings(
     ui: &mut Ui,
     app: &mut ShellCoreApp,
     ctx: &egui::Context,
@@ -521,7 +608,109 @@ fn security_settings(
     lang: Language,
     changes: &mut SettingsChanges,
 ) {
-    settings_section(ui, palette, tr(lang, "app_password"), |ui| {
+    settings_group(ui, palette, tr(lang, "system_integration"), |ui| {
+        if settings_toggle_row(
+            ui,
+            palette,
+            tr(lang, "taskbar_progress"),
+            &mut app.settings.taskbar_progress,
+            true,
+        ) {
+            changes.terminal_settings_changed = true;
+        }
+        if settings_toggle_row(
+            ui,
+            palette,
+            tr(lang, "taskbar_attention"),
+            &mut app.settings.taskbar_attention,
+            true,
+        ) {
+            changes.terminal_settings_changed = true;
+        }
+    });
+
+    settings_group(ui, palette, tr(lang, "local_data"), |ui| {
+        let config_path = app.config.database_path.display().to_string();
+        let config_copied = app
+            .config_copy_feedback
+            .is_some_and(|at| at.elapsed() < CONFIG_COPY_FEEDBACK_DURATION);
+        let copy_feedback = tr(lang, "config_file_copied");
+        settings_row(ui, palette, tr(lang, "config_file"), |ui| {
+            let feedback_width = if config_copied {
+                ui.painter()
+                    .layout_no_wrap(
+                        copy_feedback.to_owned(),
+                        FontId::proportional(13.0),
+                        palette.green,
+                    )
+                    .size()
+                    .x
+                    + ui.spacing().item_spacing.x
+            } else {
+                0.0
+            };
+            let max_path_width =
+                (ui.available_width() - 26.0 - ui.spacing().item_spacing.x - feedback_width)
+                    .max(80.0);
+            let path_width = ui
+                .painter()
+                .layout_no_wrap(config_path.clone(), FontId::monospace(13.0), palette.muted)
+                .size()
+                .x
+                .min(max_path_width);
+            ui.add_sized(
+                [path_width, SETTINGS_ROW_HEIGHT],
+                egui::Label::new(
+                    RichText::new(&config_path)
+                        .size(13.0)
+                        .monospace()
+                        .color(palette.muted),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&config_path);
+            if icon_button(
+                ui,
+                palette,
+                if config_copied {
+                    Icon::CircleCheck
+                } else {
+                    Icon::Copy
+                },
+                13.0,
+                if config_copied {
+                    copy_feedback
+                } else {
+                    tr(lang, "copy_config_file")
+                },
+                config_copied,
+            )
+            .clicked()
+            {
+                if crate::ui::clipboard::copy_file_to_clipboard(&app.config.database_path) {
+                    app.config_copy_feedback = Some(Instant::now());
+                    ctx.request_repaint();
+                    ctx.request_repaint_after(CONFIG_COPY_FEEDBACK_DURATION);
+                } else {
+                    crate::ui::clipboard::copy_text(ctx, config_path);
+                    app.config_copy_feedback = None;
+                }
+            }
+            if config_copied {
+                ui.label(RichText::new(copy_feedback).size(13.0).color(palette.green));
+            }
+        });
+    });
+}
+
+fn security_settings(
+    ui: &mut Ui,
+    app: &mut ShellCoreApp,
+    palette: Palette,
+    lang: Language,
+    changes: &mut SettingsChanges,
+) {
+    settings_group(ui, palette, tr(lang, "app_password"), |ui| {
         ui.label(
             RichText::new(tr(lang, "security_boundary"))
                 .size(13.0)
@@ -596,89 +785,15 @@ fn security_settings(
             });
         }
     });
-
-    settings_section(ui, palette, tr(lang, "local_data"), |ui| {
-        let config_path = app.config.database_path.display().to_string();
-        let config_copied = app
-            .config_copy_feedback
-            .is_some_and(|at| at.elapsed() < CONFIG_COPY_FEEDBACK_DURATION);
-        let copy_feedback = tr(lang, "config_file_copied");
-        settings_row(ui, palette, tr(lang, "config_file"), |ui| {
-            let feedback_width = if config_copied {
-                ui.painter()
-                    .layout_no_wrap(
-                        copy_feedback.to_owned(),
-                        FontId::proportional(13.0),
-                        palette.green,
-                    )
-                    .size()
-                    .x
-                    + ui.spacing().item_spacing.x
-            } else {
-                0.0
-            };
-            let max_path_width =
-                (ui.available_width() - 26.0 - ui.spacing().item_spacing.x - feedback_width)
-                    .max(80.0);
-            let path_width = ui
-                .painter()
-                .layout_no_wrap(config_path.clone(), FontId::monospace(13.0), palette.muted)
-                .size()
-                .x
-                .min(max_path_width);
-            ui.add_sized(
-                [path_width, SETTINGS_ROW_HEIGHT],
-                egui::Label::new(
-                    RichText::new(&config_path)
-                        .size(13.0)
-                        .monospace()
-                        .color(palette.muted),
-                )
-                .truncate(),
-            )
-            .on_hover_text(&config_path);
-            if icon_button(
-                ui,
-                palette,
-                if config_copied {
-                    Icon::CircleCheck
-                } else {
-                    Icon::Copy
-                },
-                13.0,
-                if config_copied {
-                    copy_feedback
-                } else {
-                    tr(lang, "copy_config_file")
-                },
-                config_copied,
-            )
-            .clicked()
-            {
-                if crate::ui::clipboard::copy_file_to_clipboard(&app.config.database_path) {
-                    app.config_copy_feedback = Some(Instant::now());
-                    ctx.request_repaint();
-                    ctx.request_repaint_after(CONFIG_COPY_FEEDBACK_DURATION);
-                } else {
-                    crate::ui::clipboard::copy_text(ctx, config_path);
-                    app.config_copy_feedback = None;
-                }
-            }
-            if config_copied {
-                ui.label(RichText::new(copy_feedback).size(13.0).color(palette.green));
-            }
-        });
-    });
 }
 
-fn settings_section(
-    ui: &mut Ui,
-    palette: Palette,
-    title: &str,
-    add_contents: impl FnOnce(&mut Ui),
-) {
+fn settings_group(ui: &mut Ui, palette: Palette, title: &str, add_contents: impl FnOnce(&mut Ui)) {
     section_label(ui, palette, title);
     ui.add_space(6.0);
+    settings_card(ui, palette, add_contents);
+}
+
+fn settings_card(ui: &mut Ui, palette: Palette, add_contents: impl FnOnce(&mut Ui)) {
     let outer_width = ui.available_width();
     let inner_width = (outer_width - SETTINGS_CARD_MARGIN * 2.0 - 2.0).max(120.0);
     Frame::new()
@@ -732,25 +847,46 @@ fn settings_row<R>(
     .inner
 }
 
-fn settings_checkbox_row(
+fn settings_toggle_row(
     ui: &mut Ui,
     palette: Palette,
     label: &str,
     checked: &mut bool,
     enabled: bool,
 ) -> bool {
-    ui.add_enabled(
-        enabled,
-        egui::Checkbox::new(
-            checked,
-            RichText::new(label).size(13.0).color(if enabled {
-                palette.text_soft
-            } else {
-                palette.muted
-            }),
-        ),
-    )
-    .changed()
+    let control_width = settings_control_width(ui);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(SETTINGS_LABEL_WIDTH, SETTINGS_ROW_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_width(SETTINGS_LABEL_WIDTH);
+                ui.add_sized(
+                    [SETTINGS_LABEL_WIDTH, SETTINGS_ROW_HEIGHT],
+                    egui::Label::new(RichText::new(label).size(13.0).monospace().color(
+                        if enabled {
+                            palette.text_soft
+                        } else {
+                            palette.muted
+                        },
+                    ))
+                    .truncate(),
+                )
+                .on_hover_text(label);
+            },
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(control_width, SETTINGS_ROW_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_width(control_width);
+                ui.add_enabled(enabled, egui::Checkbox::without_text(checked))
+                    .changed()
+            },
+        )
+        .inner
+    })
+    .inner
 }
 
 fn settings_note(ui: &mut Ui, palette: Palette, text: &str) {

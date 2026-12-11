@@ -235,8 +235,11 @@ impl ShellCoreApp {
             clear_jump_reference(folder, host_id);
         }
         self.recent_hosts.retain(|id| *id != host_id);
+        self.tunnel_profiles
+            .retain(|profile| profile.host_id != host_id);
         if let Some(storage) = &mut self.storage {
             let _ = storage.forget_recent_host(host_id);
+            let _ = storage.delete_tunnel_profiles_for_host(host_id);
         }
         if self.active_host_id == Some(host_id) {
             self.active_host_id = first_host_id(&self.hosts);
@@ -281,6 +284,11 @@ impl ShellCoreApp {
         for removed_id in &host_ids {
             for folder in &mut self.hosts {
                 clear_jump_reference(folder, *removed_id);
+            }
+            self.tunnel_profiles
+                .retain(|profile| profile.host_id != *removed_id);
+            if let Some(storage) = &mut self.storage {
+                let _ = storage.delete_tunnel_profiles_for_host(*removed_id);
             }
         }
         if self.active_tree_item.is_some_and(|item| match item {
