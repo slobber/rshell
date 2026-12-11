@@ -36,6 +36,42 @@ pub enum ConnectionBackend {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BastionKind {
+    #[default]
+    Disabled,
+    Manual,
+    Sangfor,
+    QiAnXin,
+    H3c,
+}
+
+impl BastionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Manual => "manual",
+            Self::Sangfor => "sangfor",
+            Self::QiAnXin => "qianxin",
+            Self::H3c => "h3c",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "manual" => Self::Manual,
+            "sangfor" => Self::Sangfor,
+            "qianxin" => Self::QiAnXin,
+            "h3c" => Self::H3c,
+            _ => Self::Disabled,
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self != Self::Disabled
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HostOs {
     #[default]
     Unknown,
@@ -264,6 +300,10 @@ pub struct Host {
     pub secret: String,
     pub gateway: String,
     pub jump_host_id: Option<u64>,
+    pub bastion_kind: BastionKind,
+    pub bastion_id: Option<u64>,
+    pub asset_selector: String,
+    pub ready_pattern: String,
     pub environment: String,
     pub note: String,
     pub startup_command: String,
@@ -280,6 +320,10 @@ pub struct Host {
 }
 
 impl Host {
+    pub fn via_bastion(&self) -> bool {
+        self.bastion_id.is_some()
+    }
+
     pub fn address(&self) -> String {
         match self.backend {
             ConnectionBackend::LocalWsl => {
@@ -340,6 +384,52 @@ impl HostFolder {
 
     pub fn folder_count(&self) -> usize {
         self.children.len() + self.children.iter().map(Self::folder_count).sum::<usize>()
+    }
+}
+
+pub fn sanitize_bastion_references(folders: &mut [HostFolder]) {
+    let mut bastions = Vec::new();
+    collect_bastions(folders, &mut bastions);
+    sanitize_bastion_folder(folders, &bastions);
+}
+
+fn collect_bastions(folders: &[HostFolder], out: &mut Vec<(u64, BastionKind)>) {
+    for folder in folders {
+        for host in &folder.hosts {
+            if host.backend == ConnectionBackend::Ssh
+                && host.bastion_kind.is_enabled()
+                && host.bastion_id.is_none()
+            {
+                out.push((host.id, host.bastion_kind));
+            }
+        }
+        collect_bastions(&folder.children, out);
+    }
+}
+
+fn sanitize_bastion_folder(folders: &mut [HostFolder], bastions: &[(u64, BastionKind)]) {
+    for folder in folders {
+        for host in &mut folder.hosts {
+            if let Some(bastion_id) = host.bastion_id {
+                let valid = bastion_id != host.id
+                    && host.backend == ConnectionBackend::Ssh
+                    && bastions.iter().any(|(id, _)| *id == bastion_id);
+                if !valid {
+                    host.bastion_id = None;
+                }
+            }
+            if host.bastion_id.is_some() {
+                host.bastion_kind = BastionKind::Disabled;
+            }
+            if host.bastion_kind.is_enabled() && host.backend != ConnectionBackend::Ssh {
+                host.bastion_kind = BastionKind::Disabled;
+            }
+            let pattern = host.ready_pattern.trim();
+            if !pattern.is_empty() && regex::Regex::new(pattern).is_err() {
+                host.ready_pattern.clear();
+            }
+        }
+        sanitize_bastion_folder(&mut folder.children, bastions);
     }
 }
 

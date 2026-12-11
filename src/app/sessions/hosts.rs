@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use crate::app::{FolderDraft, HostDraft, ShellCoreApp, TreeItem};
 use crate::domain::{
-    find_folder, find_folder_mut, find_host, find_host_mut, next_host_id, AuthKind,
+    find_folder, find_folder_mut, find_host, find_host_mut, next_host_id, AuthKind, BastionKind,
     ConnectionBackend, Host, HostFolder, HostStatus, KeySource, LogLevel,
 };
 
@@ -27,12 +29,17 @@ impl ShellCoreApp {
             folder_id: Some(host.folder_id),
             gateway: host.gateway,
             jump_host_id: host.jump_host_id,
+            bastion_kind: host.bastion_kind,
+            bastion_id: host.bastion_id,
+            asset_selector: host.asset_selector,
+            ready_pattern: host.ready_pattern,
             environment: host.environment,
             note: host.note,
             startup_command: host.startup_command,
             env_vars: host.env_vars,
             color: host.color,
             keep_alive: host.keep_alive.to_string(),
+            tab: crate::app::HostDialogTab::Basic,
             quick: false,
             connect_after_save: false,
         });
@@ -46,6 +53,7 @@ impl ShellCoreApp {
         let id = next_host_id(&self.hosts);
         let mut draft = draft;
         draft.jump_host_id = valid_jump_host_id(&self.hosts, draft.jump_host_id, id);
+        draft.bastion_id = valid_bastion_id(&self.hosts, draft.bastion_id, id);
         let host = match host_from_draft(&draft, id, folder_id, None) {
             Ok(host) => host,
             Err(message) => {
@@ -97,6 +105,7 @@ impl ShellCoreApp {
             || self.rdp.session_count_for_host(host_id) > 0;
         let mut draft = draft;
         draft.jump_host_id = valid_jump_host_id(&self.hosts, draft.jump_host_id, host_id);
+        draft.bastion_id = valid_bastion_id(&self.hosts, draft.bastion_id, host_id);
         let mut updated = match host_from_draft(&draft, host_id, folder_id, Some(&existing)) {
             Ok(host) => host,
             Err(message) => {
@@ -104,6 +113,20 @@ impl ShellCoreApp {
                 return;
             }
         };
+        let bastion_references = count_bastion_references(&self.hosts, host_id);
+        if bastion_references > 0 {
+            let message = self
+                .t("bastion_in_use")
+                .replace("{count}", &bastion_references.to_string());
+            if existing.bastion_kind.is_enabled() && updated.bastion_kind == BastionKind::Disabled {
+                self.toast(message);
+                return;
+            }
+            if updated.backend != ConnectionBackend::Ssh {
+                self.toast(message);
+                return;
+            }
+        }
         updated.status = if was_connected {
             HostStatus::Online
         } else {
@@ -225,6 +248,14 @@ impl ShellCoreApp {
         let Some(host) = find_host(&self.hosts, host_id).cloned() else {
             return;
         };
+        let references = count_bastion_references(&self.hosts, host_id);
+        if references > 0 {
+            let message = self
+                .t("bastion_in_use")
+                .replace("{count}", &references.to_string());
+            self.toast(message);
+            return;
+        }
         for tab_id in self.host_tab_ids(host_id) {
             self.close_tab(tab_id);
         }
@@ -270,6 +301,15 @@ impl ShellCoreApp {
         };
         let mut host_ids = Vec::new();
         collect_folder_host_ids(&folder, &mut host_ids);
+        let removed = host_ids.iter().copied().collect::<HashSet<_>>();
+        let external = bastion_references_outside(&self.hosts, &removed);
+        if external > 0 {
+            let message = self
+                .t("bastion_in_use")
+                .replace("{count}", &external.to_string());
+            self.toast(message);
+            return;
+        }
 
         for host_id in &host_ids {
             for tab_id in self.host_tab_ids(*host_id) {
@@ -444,6 +484,24 @@ fn host_from_draft(
     if name.is_empty() || (!is_wsl && ip.is_empty()) {
         return Err("Host name and IP are required".to_owned());
     }
+    let via_bastion = draft.bastion_id.is_some() && draft.backend == ConnectionBackend::Ssh;
+    if via_bastion {
+        if draft.bastion_kind.is_enabled() {
+            return Err("A bastion target cannot also act as a bastion".to_owned());
+        }
+        if draft.user.trim().is_empty() {
+            return Err("Target user is required for bastion sessions".to_owned());
+        }
+    }
+    let ready_pattern = draft.ready_pattern.trim();
+    if !ready_pattern.is_empty() && regex::Regex::new(ready_pattern).is_err() {
+        return Err("Login-ready pattern is not a valid regular expression".to_owned());
+    }
+    let effective_auth = if is_rdp || via_bastion {
+        AuthKind::Password
+    } else {
+        draft.auth
+    };
 
     let fallback_port = existing
         .map(|host| host.port)
@@ -465,8 +523,8 @@ fn host_from_draft(
     let secret = if is_rdp {
         draft.secret.clone()
     } else if is_wsl
-        || (draft.auth == AuthKind::Key && draft.key_source == KeySource::Managed)
-        || draft.auth == AuthKind::Agent
+        || (effective_auth == AuthKind::Key && draft.key_source == KeySource::Managed)
+        || effective_auth == AuthKind::Agent
     {
         String::new()
     } else {
@@ -484,24 +542,43 @@ fn host_from_draft(
         } else {
             draft.user.trim().to_owned()
         },
-        auth: if is_rdp {
-            AuthKind::Password
-        } else {
-            draft.auth
-        },
+        auth: effective_auth,
         key_source: draft.key_source,
-        key_id: if is_wsl || is_rdp { None } else { draft.key_id },
+        key_id: if is_wsl || is_rdp || via_bastion {
+            None
+        } else {
+            draft.key_id
+        },
         secret,
         gateway: if is_wsl {
             "direct".to_owned()
         } else {
             draft.gateway.clone()
         },
-        jump_host_id: if is_wsl || is_rdp {
+        jump_host_id: if is_wsl || is_rdp || via_bastion {
             None
         } else {
             draft.jump_host_id
         },
+        bastion_kind: if draft.backend == ConnectionBackend::Ssh
+            && draft.bastion_kind.is_enabled()
+            && draft.bastion_id.is_none()
+        {
+            draft.bastion_kind
+        } else {
+            BastionKind::Disabled
+        },
+        bastion_id: if via_bastion {
+            draft.bastion_id
+        } else {
+            None
+        },
+        asset_selector: if via_bastion {
+            draft.asset_selector.trim().to_owned()
+        } else {
+            String::new()
+        },
+        ready_pattern: ready_pattern.to_owned(),
         environment: draft.environment.clone(),
         note: draft.note.trim().to_owned(),
         startup_command: draft.startup_command.trim().to_owned(),
@@ -589,6 +666,54 @@ fn valid_jump_host_id(
                 jump.backend == ConnectionBackend::Ssh && jump.jump_host_id.is_none()
             })
     })
+}
+
+fn valid_bastion_id(
+    folders: &[HostFolder],
+    bastion_id: Option<u64>,
+    host_id: u64,
+) -> Option<u64> {
+    bastion_id.filter(|id| {
+        *id != host_id
+            && find_host(folders, *id).is_some_and(|bastion| {
+                bastion.backend == ConnectionBackend::Ssh
+                    && bastion.bastion_kind.is_enabled()
+                    && bastion.bastion_id.is_none()
+            })
+    })
+}
+
+fn count_bastion_references(folders: &[HostFolder], bastion_id: u64) -> usize {
+    folders
+        .iter()
+        .map(|folder| {
+            folder
+                .hosts
+                .iter()
+                .filter(|host| host.bastion_id == Some(bastion_id))
+                .count()
+                + count_bastion_references(&folder.children, bastion_id)
+        })
+        .sum()
+}
+
+fn bastion_references_outside(folders: &[HostFolder], removed: &HashSet<u64>) -> usize {
+    folders
+        .iter()
+        .map(|folder| {
+            folder
+                .hosts
+                .iter()
+                .filter(|host| {
+                    !removed.contains(&host.id)
+                        && host
+                            .bastion_id
+                            .is_some_and(|bastion_id| removed.contains(&bastion_id))
+                })
+                .count()
+                + bastion_references_outside(&folder.children, removed)
+        })
+        .sum()
 }
 
 fn max_folder_id(folders: &[HostFolder]) -> u64 {
@@ -708,6 +833,104 @@ mod tests {
         assert_eq!(valid_jump_host_id(&folders, Some(3), 1), None);
         assert_eq!(valid_jump_host_id(&folders, Some(4), 1), None);
         assert_eq!(valid_jump_host_id(&folders, Some(99), 1), None);
+    }
+
+    #[test]
+    fn bastion_target_forces_password_and_keeps_target_secret() {
+        let draft = HostDraft {
+            backend: ConnectionBackend::Ssh,
+            user: "ops".to_owned(),
+            auth: AuthKind::Key,
+            key_source: KeySource::Managed,
+            key_id: Some(9),
+            secret: "target-pass".to_owned(),
+            bastion_id: Some(3),
+            bastion_kind: BastionKind::Disabled,
+            asset_selector: " 10.0.0.9 ".to_owned(),
+            ..base_draft(ConnectionBackend::Ssh)
+        };
+        let host = host_from_draft(&draft, 1, 1, None).unwrap();
+        assert_eq!(host.auth, AuthKind::Password);
+        assert_eq!(host.key_id, None);
+        assert_eq!(host.secret, "target-pass");
+        assert_eq!(host.bastion_id, Some(3));
+        assert_eq!(host.asset_selector, "10.0.0.9");
+        assert_eq!(host.jump_host_id, None);
+        assert_eq!(host.bastion_kind, BastionKind::Disabled);
+    }
+
+    #[test]
+    fn bastion_target_requires_user_and_valid_pattern() {
+        let missing_user = HostDraft {
+            bastion_id: Some(3),
+            user: String::new(),
+            ..base_draft(ConnectionBackend::Ssh)
+        };
+        assert!(host_from_draft(&missing_user, 1, 1, None).is_err());
+
+        let invalid_pattern = HostDraft {
+            bastion_id: Some(3),
+            ready_pattern: "[".to_owned(),
+            ..base_draft(ConnectionBackend::Ssh)
+        };
+        assert!(host_from_draft(&invalid_pattern, 1, 1, None).is_err());
+
+        let nested = HostDraft {
+            bastion_id: Some(3),
+            bastion_kind: BastionKind::Sangfor,
+            ..base_draft(ConnectionBackend::Ssh)
+        };
+        assert!(host_from_draft(&nested, 1, 1, None).is_err());
+    }
+
+    #[test]
+    fn valid_bastion_reference_requires_enabled_direct_ssh_host() {
+        let bastion =
+            host_from_draft(&base_draft(ConnectionBackend::Ssh), 2, 1, None).unwrap();
+        let mut enabled = bastion.clone();
+        enabled.bastion_kind = BastionKind::Sangfor;
+        let disabled = bastion.clone();
+        let mut nested = bastion.clone();
+        nested.id = 5;
+        nested.bastion_id = Some(2);
+        let rdp = host_from_draft(&base_draft(ConnectionBackend::Rdp), 6, 1, None).unwrap();
+        let mut folder = HostFolder::new(1, "folder");
+        folder.hosts = vec![enabled, disabled, nested, rdp];
+        let folders = [folder];
+
+        assert_eq!(valid_bastion_id(&folders, Some(2), 1), Some(2));
+        assert_eq!(valid_bastion_id(&folders, Some(2), 2), None);
+        assert_eq!(valid_bastion_id(&folders, Some(3), 1), None);
+        assert_eq!(valid_bastion_id(&folders, Some(5), 1), None);
+        assert_eq!(valid_bastion_id(&folders, Some(6), 1), None);
+        assert_eq!(valid_bastion_id(&folders, Some(99), 1), None);
+    }
+
+    #[test]
+    fn bastion_reference_counts_include_nested_folders() {
+        let mut outer = HostFolder::new(1, "outer");
+        let mut bastion = host_from_draft(&base_draft(ConnectionBackend::Ssh), 2, 1, None).unwrap();
+        bastion.bastion_kind = BastionKind::Sangfor;
+        outer.hosts.push(bastion);
+        let mut child = HostFolder::new(3, "child");
+        child.parent_id = Some(1);
+        let mut target_a =
+            host_from_draft(&base_draft(ConnectionBackend::Ssh), 4, 3, None).unwrap();
+        target_a.bastion_id = Some(2);
+        target_a.folder_id = 3;
+        let mut target_b =
+            host_from_draft(&base_draft(ConnectionBackend::Ssh), 5, 3, None).unwrap();
+        target_b.bastion_id = Some(2);
+        target_b.folder_id = 3;
+        child.hosts = vec![target_a, target_b];
+        outer.children = vec![child];
+        let folders = vec![outer];
+
+        assert_eq!(count_bastion_references(&folders, 2), 2);
+        let removed = HashSet::from([2_u64, 4, 5]);
+        assert_eq!(bastion_references_outside(&folders, &removed), 0);
+        let removed = HashSet::from([2_u64]);
+        assert_eq!(bastion_references_outside(&folders, &removed), 2);
     }
 
     #[test]

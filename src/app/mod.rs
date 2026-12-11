@@ -32,10 +32,11 @@ use crate::storage::{Persistence, SavedKeySummary, SecurityRecord};
 use crate::ui;
 
 pub use state::{
-    AppLock, ChmodDialog, CommandHistoryDialog, ConsoleTab, DropTarget, EditorDialog, FolderDraft,
-    FontCache, HashAlgorithm, HashDialog, HostDraft, HostTreeDrag, LatencySample, LogSelection,
-    SecurityAction, SettingsSection, SftpFileDialog, SftpFileOperation, SidebarTab, TabDrag, TreeItem,
-    TreeRename,
+    AppLock, BastionStatus, ChmodDialog, CommandHistoryDialog, ConsoleTab, DropTarget, EditorDialog,
+    FolderDraft, FontCache, HashAlgorithm, HashDialog, HostDialogTab, HostDraft, HostTreeDrag,
+    LatencySample,
+    LogSelection, SecurityAction, SettingsSection, SftpFileDialog, SftpFileOperation, SidebarTab,
+    TabDrag, TreeItem, TreeRename,
 };
 
 pub struct ShellCoreApp {
@@ -60,6 +61,7 @@ pub struct ShellCoreApp {
     pub pending_startup_commands: HashMap<u64, (Instant, String)>,
     pub reconnect_attempts: HashMap<u64, u32>,
     pub latency_samples: HashMap<u64, LatencySample>,
+    pub bastion_status: HashMap<u64, BastionStatus>,
     pub manual_disconnects: HashSet<u64>,
     pub workspace: Workspace,
     pub next_tab_id: u64,

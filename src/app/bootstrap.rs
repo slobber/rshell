@@ -90,6 +90,7 @@ impl ShellCoreApp {
             pending_startup_commands: Default::default(),
             reconnect_attempts: Default::default(),
             latency_samples: Default::default(),
+            bastion_status: Default::default(),
             manual_disconnects: HashSet::new(),
             workspace: Workspace::new(),
             next_tab_id: 1,
@@ -268,6 +269,13 @@ impl ShellCoreApp {
             }
             "rdp" => self.new_rdp_tab_for_host(host_id),
             "dialog" => self.open_new_session(),
+            "dialog_advanced" => {
+                self.open_new_session();
+                if let Some(draft) = self.host_dialog.as_mut() {
+                    draft.tab = crate::app::HostDialogTab::Advanced;
+                    draft.bastion_kind = crate::domain::BastionKind::Sangfor;
+                }
+            }
             "settings" => self.settings_open = true,
             "keyring" => self.keyring_open = true,
             _ => {}

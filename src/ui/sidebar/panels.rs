@@ -347,6 +347,24 @@ pub(super) fn properties(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) 
                                     },
                                 };
                                 property_row(ui, palette, app.t("auth_key"), &credential);
+                                if host.via_bastion() {
+                                    let bastion_name = host
+                                        .bastion_id
+                                        .and_then(|id| crate::domain::find_host(&app.hosts, id))
+                                        .map(|bastion| bastion.name.clone())
+                                        .unwrap_or_else(|| "—".to_owned());
+                                    property_row(ui, palette, app.t("bastion_host"), &bastion_name);
+                                    property_row(
+                                        ui,
+                                        palette,
+                                        app.t("bastion_asset_selector"),
+                                        if host.asset_selector.trim().is_empty() {
+                                            &host.ip
+                                        } else {
+                                            &host.asset_selector
+                                        },
+                                    );
+                                }
                                 property_row(ui, palette, app.t("gateway"), &host.gateway);
                                 property_row(
                                     ui,
@@ -392,6 +410,9 @@ pub(super) fn properties_height(app: &ShellCoreApp) -> f32 {
         crate::domain::ConnectionBackend::Rdp => 6,
         crate::domain::ConnectionBackend::Ssh => 7,
     };
+    if host.via_bastion() {
+        rows += 2;
+    }
     if !host.note.trim().is_empty() {
         rows += 1;
     }

@@ -408,7 +408,7 @@ pub(super) fn draw_host(
                 Icon::SwitchHorizontal,
                 crate::i18n::tr(language, "open_sftp"),
                 "",
-                true,
+                !host.via_bastion(),
                 false,
             )
         {

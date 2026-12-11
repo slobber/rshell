@@ -139,7 +139,6 @@ impl RdpManager {
             .with_pointer_software_rendering(true)
             .with_compression(true)
             .with_clipboard(ClipboardType::Enable)
-            .with_rdpdr(true)
             .with_autologon(true)
             // KRDP (KDE Plasma) closes the session during capability exchange
             // when the client does not advertise the Graphics Pipeline extension.
@@ -158,8 +157,6 @@ impl RdpManager {
         };
         let (output_tx, mut output_rx) = output_channel(64);
         let client = RdpClient::new(config, output_tx);
-        #[cfg(windows)]
-        let client = attach_drive_redirection(client);
         let input = client.input_sender();
         #[cfg(windows)]
         let (client, clipboard_host) = match clipboard::start(input.clone()) {
@@ -399,61 +396,6 @@ impl Default for RdpManager {
     }
 }
 
-#[cfg(windows)]
-fn attach_drive_redirection(client: RdpClient) -> RdpClient {
-    let drives = fixed_volume_roots()
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, (letter, root))| {
-            match ironrdp_rdpdr_native::RedirectedDrive::new(
-                index as u32 + 1,
-                format!("RShell {letter}"),
-                root,
-                false,
-            ) {
-                Ok(drive) => Some(drive),
-                Err(error) => {
-                    eprintln!("Could not share local drive {letter}: {error}");
-                    None
-                }
-            }
-        })
-        .collect::<Vec<_>>();
-    if drives.is_empty() {
-        return client;
-    }
-    let factory = match ironrdp_rdpdr_native::WindowsRdpdrBackendFactory::from_drives(drives) {
-        Ok(factory) => factory,
-        Err(error) => {
-            eprintln!("Could not configure RDP drive redirection: {error}");
-            return client;
-        }
-    };
-    client.with_rdpdr_backend_factory(Box::new(factory))
-}
-
-#[cfg(windows)]
-fn fixed_volume_roots() -> Vec<(char, String)> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
-    use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
-
-    let mut roots = Vec::new();
-    for letter in b'C'..=b'Z' {
-        let letter = char::from(letter);
-        let root = format!("{letter}:\\");
-        let wide = std::ffi::OsStr::new(&root)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        let kind = unsafe { GetDriveTypeW(windows::core::PCWSTR::from_raw(wide.as_ptr())) };
-        if kind == DRIVE_FIXED && std::fs::read_dir(&root).is_ok() {
-            roots.push((letter, root));
-        }
-    }
-    roots
-}
-
 fn forward_output(
     event_tx: &Sender<RdpEvent>,
     event: RdpOutputEvent,
@@ -516,17 +458,3 @@ fn describe_connection_failure(error: &impl std::fmt::Debug) -> String {
     }
 }
 
-#[cfg(all(test, windows))]
-mod tests {
-    use super::fixed_volume_roots;
-
-    #[test]
-    fn enumerates_accessible_fixed_volumes_for_redirection() {
-        let roots = fixed_volume_roots();
-        assert!(
-            !roots.is_empty(),
-            "a Windows host should expose at least one accessible fixed volume"
-        );
-        assert!(roots.iter().all(|(_, root)| root.ends_with(":\\")));
-    }
-}

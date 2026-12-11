@@ -100,6 +100,10 @@ impl Persistence {
                     secret_enc BLOB,
                     gateway TEXT NOT NULL DEFAULT '',
                     jump_host_id INTEGER,
+                    bastion_kind TEXT NOT NULL DEFAULT 'disabled',
+                    bastion_id INTEGER,
+                    asset_selector TEXT NOT NULL DEFAULT '',
+                    ready_pattern TEXT NOT NULL DEFAULT '',
                     environment TEXT NOT NULL DEFAULT '',
                     note TEXT NOT NULL DEFAULT '',
                     startup_command TEXT NOT NULL DEFAULT '',
@@ -188,6 +192,10 @@ impl Persistence {
         self.ensure_column("hosts", "note", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("hosts", "startup_command", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("hosts", "env_vars", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column("hosts", "bastion_kind", "TEXT NOT NULL DEFAULT 'disabled'")?;
+        self.ensure_column("hosts", "bastion_id", "INTEGER")?;
+        self.ensure_column("hosts", "asset_selector", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column("hosts", "ready_pattern", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("hosts", "jump_host_id", "INTEGER")?;
         self.conn
             .execute_batch("PRAGMA user_version = 6;")
@@ -375,6 +383,10 @@ mod tests {
             secret: "secret-password-value".to_owned(),
             gateway: "direct".to_owned(),
             jump_host_id: Some(7),
+            bastion_kind: crate::domain::BastionKind::Sangfor,
+            bastion_id: None,
+            asset_selector: "10.0.0.2".to_owned(),
+            ready_pattern: "^root@.*# $".to_owned(),
             environment: "TEST".to_owned(),
             note: "production database\nrestart carefully".to_owned(),
             startup_command: "cd /srv && tmux attach".to_owned(),
@@ -412,6 +424,12 @@ mod tests {
         assert_eq!(loaded[0].hosts[0].jump_host_id, Some(7));
         assert_eq!(loaded[0].hosts[0].startup_command, "cd /srv && tmux attach");
         assert_eq!(loaded[0].hosts[0].env_vars, "EDITOR=vim\nTZ=UTC");
+        assert_eq!(
+            loaded[0].hosts[0].bastion_kind,
+            crate::domain::BastionKind::Sangfor
+        );
+        assert_eq!(loaded[0].hosts[0].asset_selector, "10.0.0.2");
+        assert_eq!(loaded[0].hosts[0].ready_pattern, "^root@.*# $");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -431,6 +449,10 @@ mod tests {
                 secret: String::new(),
                 gateway: String::new(),
                 jump_host_id: None,
+                bastion_kind: crate::domain::BastionKind::Disabled,
+                bastion_id: None,
+                asset_selector: String::new(),
+                ready_pattern: String::new(),
                 environment: String::new(),
                 note: String::new(),
                 startup_command: String::new(),
@@ -488,6 +510,85 @@ mod tests {
     }
 
     #[test]
+    fn loading_clears_invalid_bastion_references() {
+        fn host(id: u64, name: &str) -> Host {
+            Host {
+                id,
+                folder_id: 1,
+                name: name.to_owned(),
+                ip: format!("10.0.0.{id}"),
+                port: 22,
+                user: "root".to_owned(),
+                auth: AuthKind::Password,
+                key_source: KeySource::FileSystem,
+                key_id: None,
+                secret: String::new(),
+                gateway: String::new(),
+                jump_host_id: None,
+                bastion_kind: crate::domain::BastionKind::Disabled,
+                bastion_id: None,
+                asset_selector: String::new(),
+                ready_pattern: String::new(),
+                environment: String::new(),
+                note: String::new(),
+                startup_command: String::new(),
+                env_vars: String::new(),
+                color: None,
+                keep_alive: 30,
+                backend: ConnectionBackend::Ssh,
+                os: crate::domain::HostOs::Linux,
+                wsl_distro: None,
+                status: HostStatus::Offline,
+                latency_ms: None,
+                rdp_mode: RdpConnectionMode::Auto,
+                credentials_unavailable: false,
+            }
+        }
+
+        let unique = format!(
+            "rshell-bastion-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let path = std::env::temp_dir().join(unique).join("test.db");
+        let cipher = DataCipher::new([9u8; 32]);
+        let mut folder = HostFolder::new(1, "root");
+        let mut bastion = host(2, "bastion");
+        bastion.bastion_kind = crate::domain::BastionKind::Sangfor;
+        let mut target = host(3, "target");
+        target.bastion_id = Some(2);
+        let mut dangling = host(4, "dangling");
+        dangling.bastion_id = Some(99);
+        let mut nested = host(5, "nested");
+        nested.bastion_kind = crate::domain::BastionKind::Manual;
+        nested.bastion_id = Some(2);
+        folder.hosts = vec![bastion, target, dangling, nested];
+        {
+            let mut persistence = Persistence::open(&path).unwrap();
+            persistence.save_host_tree(&[folder], &cipher).unwrap();
+        }
+        let persistence = Persistence::open(&path).unwrap();
+        let loaded = persistence.load_host_tree(&cipher).unwrap();
+        let hosts = &loaded[0].hosts;
+        assert_eq!(
+            hosts.iter().find(|host| host.id == 2).unwrap().bastion_kind,
+            crate::domain::BastionKind::Sangfor
+        );
+        assert_eq!(
+            hosts.iter().find(|host| host.id == 3).unwrap().bastion_id,
+            Some(2)
+        );
+        assert_eq!(
+            hosts.iter().find(|host| host.id == 4).unwrap().bastion_id,
+            None
+        );
+        let nested = hosts.iter().find(|host| host.id == 5).unwrap();
+        assert_eq!(nested.bastion_id, Some(2));
+        assert_eq!(nested.bastion_kind, crate::domain::BastionKind::Disabled);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn rdp_host_credentials_and_mode_round_trip() {
         let unique = format!(
             "rshell-rdp-test-{}-{}",
@@ -510,6 +611,10 @@ mod tests {
             secret: "saved-rdp-password".to_owned(),
             gateway: String::new(),
             jump_host_id: None,
+            bastion_kind: crate::domain::BastionKind::Disabled,
+            bastion_id: None,
+            asset_selector: String::new(),
+            ready_pattern: String::new(),
             environment: "TEST".to_owned(),
             note: String::new(),
             startup_command: String::new(),

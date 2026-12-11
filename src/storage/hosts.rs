@@ -56,7 +56,8 @@ impl Persistence {
                 "SELECT id, folder_id, name, ip, port, auth_type,
                         username_enc, secret_enc, gateway, environment, keep_alive,
                         backend_type, wsl_distro, key_source, key_id, os_kind, rdp_mode,
-                        color, note, startup_command, jump_host_id, env_vars
+                        color, note, startup_command, jump_host_id, env_vars,
+                        bastion_kind, bastion_id, asset_selector, ready_pattern
                  FROM hosts ORDER BY sort_order, id",
             )
             .map_err(|error| error.to_string())?;
@@ -85,6 +86,10 @@ impl Persistence {
                     row.get::<_, String>(19)?,
                     row.get::<_, Option<i64>>(20)?,
                     row.get::<_, String>(21)?,
+                    row.get::<_, String>(22)?,
+                    row.get::<_, Option<i64>>(23)?,
+                    row.get::<_, String>(24)?,
+                    row.get::<_, String>(25)?,
                 ))
             })
             .map_err(|error| error.to_string())?;
@@ -112,6 +117,10 @@ impl Persistence {
                 startup_command,
                 jump_host_id,
                 env_vars,
+                bastion_kind,
+                bastion_id,
+                asset_selector,
+                ready_pattern,
             ) = row.map_err(|error| error.to_string())?;
             let auth = AuthKind::parse(&auth_type);
             let key_source = KeySource::parse(&key_source);
@@ -148,6 +157,10 @@ impl Persistence {
                     secret: secret.unwrap_or_default(),
                     gateway,
                     jump_host_id: jump_host_id.map(|id| id as u64),
+                    bastion_kind: crate::domain::BastionKind::parse(&bastion_kind),
+                    bastion_id: bastion_id.map(|id| id as u64),
+                    asset_selector,
+                    ready_pattern,
                     environment,
                     note,
                     startup_command,
@@ -202,6 +215,7 @@ impl Persistence {
             .map(|id| build(id, &mut folders, &children_map))
             .collect::<Vec<_>>();
         roots.sort_by_key(|folder| folder.sort_order);
+        crate::domain::sanitize_bastion_references(&mut roots);
         Ok(roots)
     }
 
@@ -258,10 +272,11 @@ impl Persistence {
                              secret_enc, gateway, environment, keep_alive,
                              backend_type, wsl_distro, key_source, key_id,
                              os_kind, rdp_mode, color, note, startup_command,
-                             jump_host_id, sort_order, env_vars)
+                             jump_host_id, sort_order, env_vars,
+                             bastion_kind, bastion_id, asset_selector, ready_pattern)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                                  ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
-                                 ?23)",
+                                 ?23, ?24, ?25, ?26, ?27)",
                         params![
                             host.id as i64,
                             folder.id as i64,
@@ -285,7 +300,11 @@ impl Persistence {
                             host.startup_command,
                             host.jump_host_id.map(|id| id as i64),
                             index as i64,
-                            host.env_vars
+                            host.env_vars,
+                            host.bastion_kind.as_str(),
+                            host.bastion_id.map(|id| id as i64),
+                            host.asset_selector,
+                            host.ready_pattern
                         ],
                     )
                     .map_err(|error| error.to_string())?;

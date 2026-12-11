@@ -62,6 +62,10 @@ impl ShellCoreApp {
 
     pub fn duplicate_tab(&mut self, source: &SessionTab) -> Option<SessionTab> {
         let host = find_host(&self.hosts, source.host_id)?.clone();
+        if source.kind == TabKind::Sftp && host.via_bastion() {
+            self.toast(self.t("bastion_sftp_unsupported"));
+            return None;
+        }
         self.active_host_id = Some(host.id);
         let id = self.allocate_tab_id();
         let mut tab = match source.kind {
@@ -131,6 +135,10 @@ impl ShellCoreApp {
             self.toast(message);
             return;
         }
+        if host.via_bastion() {
+            self.toast(self.t("bastion_sftp_unsupported"));
+            return;
+        }
         if let Some(pane) = self.workspace.focused() {
             if let Some(existing) = pane
                 .tabs
@@ -188,6 +196,7 @@ impl ShellCoreApp {
         self.ssh.close_tab(tab_id);
         self.session_log.stop(tab_id);
         self.pending_startup_commands.remove(&tab_id);
+        self.bastion_status.remove(&tab_id);
         if self
             .command_history
             .as_ref()
@@ -345,6 +354,13 @@ impl ShellCoreApp {
         };
         if host.backend != ConnectionBackend::Ssh {
             self.toast(self.t("sftp_ssh_only"));
+            tab.local_cwd = crate::local_fs::display_path(&crate::local_fs::home_dir());
+            tab.local_path_input = tab.local_cwd.clone();
+            refresh_local_directory(tab);
+            return;
+        }
+        if host.via_bastion() {
+            self.toast(self.t("bastion_sftp_unsupported"));
             tab.local_cwd = crate::local_fs::display_path(&crate::local_fs::home_dir());
             tab.local_path_input = tab.local_cwd.clone();
             refresh_local_directory(tab);
@@ -633,6 +649,10 @@ mod tests {
             secret: "password".to_owned(),
             gateway: "direct".to_owned(),
             jump_host_id: None,
+            bastion_kind: crate::domain::BastionKind::Disabled,
+            bastion_id: None,
+            asset_selector: String::new(),
+            ready_pattern: String::new(),
             environment: "TEST".to_owned(),
             note: String::new(),
             startup_command: String::new(),

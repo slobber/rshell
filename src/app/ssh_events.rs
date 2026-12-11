@@ -8,9 +8,27 @@ use crate::domain::{
 };
 use crate::ssh::SshEvent;
 
-use super::{LatencySample, ShellCoreApp};
+use super::{BastionStatus, LatencySample, ShellCoreApp};
 
 impl ShellCoreApp {
+    fn tab_startup_script(&mut self, tab_id: u64, host_id: u64) -> String {
+        let mut startup_command = find_host(&self.hosts, host_id)
+            .map(|host| session_script(&host.env_vars, &host.startup_command))
+            .unwrap_or_default();
+        let pending_cd = self
+            .workspace
+            .find_tab_mut(tab_id)
+            .filter(|tab| tab.kind == TabKind::Terminal)
+            .and_then(|tab| tab.pending_cd.take());
+        if let Some(cwd) = pending_cd {
+            if !startup_command.trim().is_empty() {
+                startup_command.push('\n');
+            }
+            startup_command.push_str(&cd_command(&cwd));
+        }
+        startup_command
+    }
+
     pub(super) fn poll_ssh_events(&mut self, ctx: &egui::Context) {
         let events = self.ssh.drain_events();
         if events.is_empty() {
@@ -86,24 +104,67 @@ impl ShellCoreApp {
                         .as_ref()
                         .map(|(address, _)| address.clone())
                         .unwrap_or_else(|| format!("host #{host_id}"));
+                    let via_bastion = find_host(&self.hosts, host_id)
+                        .is_some_and(|host| host.via_bastion());
                     if let Some(host) = find_host_mut(&mut self.hosts, host_id) {
-                        host.status = HostStatus::Online;
+                        host.status = if via_bastion {
+                            HostStatus::Connecting
+                        } else {
+                            HostStatus::Online
+                        };
                         host.latency_ms = Some(latency_ms);
                     }
-                    let mut startup_command = find_host(&self.hosts, host_id)
-                        .map(|host| session_script(&host.env_vars, &host.startup_command))
-                        .unwrap_or_default();
-                    let pending_cd = self
-                        .workspace
-                        .find_tab_mut(tab_id)
-                        .filter(|tab| tab.kind == TabKind::Terminal)
-                        .and_then(|tab| tab.pending_cd.take());
-                    if let Some(cwd) = pending_cd {
-                        if !startup_command.trim().is_empty() {
-                            startup_command.push('\n');
+                    if !via_bastion {
+                        let startup_command = self.tab_startup_script(tab_id, host_id);
+                        if !startup_command.trim().is_empty()
+                            && self
+                                .workspace
+                                .find_tab(tab_id)
+                                .is_some_and(|tab| tab.kind == TabKind::Terminal)
+                        {
+                            self.pending_startup_commands.insert(
+                                tab_id,
+                                (Instant::now() + Duration::from_millis(800), startup_command),
+                            );
                         }
-                        startup_command.push_str(&cd_command(&cwd));
                     }
+                    let message = match host_info.map(|(_, backend)| backend) {
+                        Some(ConnectionBackend::LocalWsl) => {
+                            format!("WSL shell started: {address} in {latency_ms} ms.")
+                        }
+                        _ => format!("SSH authenticated to {address} in {latency_ms} ms."),
+                    };
+                    self.log(LogLevel::Success, message);
+                    if !via_bastion {
+                        self.start_auto_tunnels(host_id);
+                    }
+                }
+                SshEvent::BastionState {
+                    tab_id,
+                    phase,
+                    reason,
+                    paused,
+                } => {
+                    self.bastion_status.insert(
+                        tab_id,
+                        BastionStatus {
+                            phase,
+                            reason: reason.clone(),
+                            paused,
+                        },
+                    );
+                    if paused {
+                        if let Some(reason) = reason {
+                            self.log(LogLevel::Warning, format!("Bastion: {reason}"));
+                        }
+                    }
+                }
+                SshEvent::SessionReady { tab_id, host_id } => {
+                    if let Some(host) = find_host_mut(&mut self.hosts, host_id) {
+                        host.status = HostStatus::Online;
+                    }
+                    self.bastion_status.remove(&tab_id);
+                    let startup_command = self.tab_startup_script(tab_id, host_id);
                     if !startup_command.trim().is_empty()
                         && self
                             .workspace
@@ -115,14 +176,13 @@ impl ShellCoreApp {
                             (Instant::now() + Duration::from_millis(800), startup_command),
                         );
                     }
-                    let message = match host_info.map(|(_, backend)| backend) {
-                        Some(ConnectionBackend::LocalWsl) => {
-                            format!("WSL shell started: {address} in {latency_ms} ms.")
-                        }
-                        _ => format!("SSH authenticated to {address} in {latency_ms} ms."),
-                    };
-                    self.log(LogLevel::Success, message);
-                    self.start_auto_tunnels(host_id);
+                    let name = find_host(&self.hosts, host_id)
+                        .map(|host| host.name.clone())
+                        .unwrap_or_else(|| format!("host #{host_id}"));
+                    self.log(
+                        LogLevel::Success,
+                        format!("Bastion session ready: {name}."),
+                    );
                 }
                 SshEvent::Latency {
                     host_id,
@@ -240,6 +300,7 @@ impl ShellCoreApp {
                 } => {
                     let session_was_active = self.ssh.has_session(tab_id);
                     self.ssh.forget_session(tab_id);
+                    self.bastion_status.remove(&tab_id);
                     self.tunnels.retain(|tunnel| tunnel.tab_id != tab_id);
                     if session_was_active {
                         if let Some(tab) = self.workspace.find_tab_mut(tab_id) {

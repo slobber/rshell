@@ -1,4 +1,6 @@
-use eframe::egui::{self, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Ui, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Stroke, Ui, Vec2,
+};
 
 use crate::app::ShellCoreApp;
 use crate::domain::{find_host, HighlightRule, SessionTab, TerminalSearch, TerminalSelection};
@@ -6,8 +8,10 @@ use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::theme::{Palette, TerminalPalette};
 use crate::ui::clipboard::copy_text;
+use crate::ssh::bastion::BastionPhase;
 use crate::ui::components::{
     context_menu_item, context_menu_separator, icon_button, prepare_context_menu,
+    secondary_button,
 };
 use crate::ui::text_input::TextInput;
 
@@ -32,6 +36,65 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
     let lang = app.settings.language;
     let zoom = app.settings.terminal_zoom;
     let terminal_palette = TerminalPalette::for_theme(app.settings.terminal_theme);
+    if let Some(status) = app.bastion_status.get(&tab.id).cloned() {
+        let phase_text = match status.phase {
+            BastionPhase::WaitingForAsset => app.t("bastion_phase_asset"),
+            BastionPhase::WaitingForUsername => app.t("bastion_phase_username"),
+            BastionPhase::WaitingForPassword => app.t("bastion_phase_password"),
+            BastionPhase::WaitingForShell => app.t("bastion_phase_shell"),
+            BastionPhase::Paused => app.t("bastion_phase_paused"),
+            BastionPhase::Manual => app.t("bastion_phase_manual"),
+            BastionPhase::Ready => app.t("bastion_phase_ready"),
+            BastionPhase::Cancelled => app.t("bastion_phase_paused"),
+        };
+        Frame::new()
+            .fill(palette.raised)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(phase_text)
+                            .size(12.0)
+                            .color(if status.paused {
+                                palette.amber
+                            } else {
+                                palette.text_soft
+                            }),
+                    );
+                    if let Some(reason) = &status.reason {
+                        ui.label(RichText::new(reason).size(12.0).color(palette.muted));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(ui, palette, tr(lang, "bastion_cancel")).clicked() {
+                            app.ssh.cancel_bastion(tab.id);
+                            app.bastion_status.remove(&tab.id);
+                        }
+                        if status.paused {
+                            if secondary_button(ui, palette, tr(lang, "bastion_resume")).clicked()
+                            {
+                                app.ssh.resume_bastion(tab.id);
+                                if let Some(current) = app.bastion_status.get_mut(&tab.id) {
+                                    current.paused = false;
+                                    current.reason = None;
+                                }
+                            }
+                            if secondary_button(ui, palette, tr(lang, "bastion_copy_screen"))
+                                .clicked()
+                            {
+                                let text = tab
+                                    .terminal
+                                    .with_screen(|screen| screen.contents())
+                                    .unwrap_or_default();
+                                ui.ctx().copy_text(text);
+                            }
+                        }
+                    });
+                });
+            });
+        ui.add_space(4.0);
+    }
     let available = ui.available_size();
     let terminal_height = available.y.max(70.0);
 

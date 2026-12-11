@@ -5,6 +5,8 @@ use crate::domain::{
     find_host, find_host_mut, ConnectionBackend, HostStatus, LogLevel, RdpConnectionMode,
     SessionTab, TabKind,
 };
+use crate::ssh::bastion::BastionContext;
+use crate::ssh::SessionPlan;
 
 const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
@@ -311,7 +313,38 @@ impl ShellCoreApp {
             }
             return;
         }
-        let auth = match self.resolve_ssh_auth(&host) {
+        let (transport, bastion) = match host.bastion_id {
+            Some(bastion_id) => {
+                let bastion_host = find_host(&self.hosts, bastion_id).cloned();
+                let Some(bastion_host) = bastion_host.filter(|bastion| {
+                    bastion.backend == ConnectionBackend::Ssh
+                        && bastion.bastion_kind.is_enabled()
+                }) else {
+                    if let Some(host) = find_host_mut(&mut self.hosts, tab.host_id) {
+                        host.status = HostStatus::Error;
+                    }
+                    let message = self.t("bastion_missing").to_owned();
+                    self.log(LogLevel::Error, message.clone());
+                    tab.terminal
+                        .write_text(&format!("Connection failed: {message}\r\n"));
+                    return;
+                };
+                let context = BastionContext {
+                    asset_selector: if host.asset_selector.trim().is_empty() {
+                        host.ip.clone()
+                    } else {
+                        host.asset_selector.trim().to_owned()
+                    },
+                    target_user: host.user.clone(),
+                    target_password: host.secret.clone(),
+                    ready_pattern: Some(host.ready_pattern.trim().to_owned())
+                        .filter(|pattern| !pattern.is_empty()),
+                };
+                (bastion_host, Some(context))
+            }
+            None => (host.clone(), None),
+        };
+        let auth = match self.resolve_ssh_auth(&transport) {
             Ok(auth) => auth,
             Err(error) => {
                 if let Some(host) = find_host_mut(&mut self.hosts, tab.host_id) {
@@ -323,7 +356,7 @@ impl ShellCoreApp {
                 return;
             }
         };
-        let jump = match self.resolve_ssh_jump(&host) {
+        let jump = match self.resolve_ssh_jump(&transport) {
             Ok(jump) => jump,
             Err(error) => {
                 if let Some(host) = find_host_mut(&mut self.hosts, tab.host_id) {
@@ -339,16 +372,27 @@ impl ShellCoreApp {
         let result = match tab.kind {
             TabKind::Terminal => {
                 let (rows, cols) = tab.terminal.size();
+                let plan = SessionPlan {
+                    target: host.clone(),
+                    transport,
+                    bastion,
+                };
                 self.ssh.open_terminal(
                     tab.id,
-                    host.clone(),
+                    plan,
                     auth,
                     jump,
                     u32::from(cols),
                     u32::from(rows),
                 )
             }
-            TabKind::Sftp => self.ssh.open_sftp(tab.id, host.clone(), auth, jump),
+            TabKind::Sftp => {
+                if host.via_bastion() {
+                    self.toast(self.t("bastion_sftp_unsupported"));
+                    return;
+                }
+                self.ssh.open_sftp(tab.id, host.clone(), auth, jump)
+            }
             TabKind::Rdp => return,
         };
         if let Err(error) = result {

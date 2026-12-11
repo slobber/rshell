@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use crate::domain::{AuthKind, ConnectionBackend, DropZone, HostOs, KeySource};
+use crate::domain::{
+    AuthKind, BastionKind, ConnectionBackend, DropZone, HostOs, KeySource,
+};
+use crate::ssh::bastion::BastionPhase;
 use crate::ssh::FileHashes;
 use crate::storage::CommandHistoryEntry;
 
@@ -9,6 +12,13 @@ use crate::storage::CommandHistoryEntry;
 pub enum SidebarTab {
     Hosts,
     Tunnels,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostDialogTab {
+    #[default]
+    Basic,
+    Advanced,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,12 +122,17 @@ pub struct HostDraft {
     pub folder_id: Option<u64>,
     pub gateway: String,
     pub jump_host_id: Option<u64>,
+    pub bastion_kind: BastionKind,
+    pub bastion_id: Option<u64>,
+    pub asset_selector: String,
+    pub ready_pattern: String,
     pub environment: String,
     pub note: String,
     pub startup_command: String,
     pub env_vars: String,
     pub color: Option<[u8; 3]>,
     pub keep_alive: String,
+    pub tab: HostDialogTab,
     pub quick: bool,
     pub connect_after_save: bool,
 }
@@ -141,12 +156,17 @@ impl Default for HostDraft {
             folder_id: None,
             gateway: "direct".to_owned(),
             jump_host_id: None,
+            bastion_kind: BastionKind::Disabled,
+            bastion_id: None,
+            asset_selector: String::new(),
+            ready_pattern: String::new(),
             environment: "LOCAL".to_owned(),
             note: String::new(),
             startup_command: String::new(),
             env_vars: String::new(),
             color: None,
             keep_alive: "30".to_owned(),
+            tab: HostDialogTab::Basic,
             quick: false,
             connect_after_save: true,
         }
@@ -240,6 +260,13 @@ pub enum TreeItem {
 pub struct LatencySample {
     pub last_ms: u32,
     pub jitter_ms: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct BastionStatus {
+    pub phase: BastionPhase,
+    pub reason: Option<String>,
+    pub paused: bool,
 }
 
 #[derive(Clone, Debug)]

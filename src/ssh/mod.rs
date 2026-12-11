@@ -14,8 +14,12 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::domain::{FileEntry, Host, HostOs, LogLevel, TransferConflict};
+use crate::domain::{BastionKind, FileEntry, Host, HostOs, LogLevel, TransferConflict};
 use crate::local_fs;
+
+pub mod bastion;
+
+use bastion::{BastionContext, BastionDriver, BastionPhase, DriverAction, ScreenView};
 
 #[derive(Clone, Debug)]
 pub enum SshAuthMaterial {
@@ -28,6 +32,15 @@ pub enum SshAuthMaterial {
 pub struct JumpConnection {
     pub host: Host,
     pub auth: SshAuthMaterial,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionPlan {
+    /// Host shown in the tree; also the id used by tabs and events.
+    pub target: Host,
+    /// Endpoint that actually carries the SSH connection.
+    pub transport: Host,
+    pub bastion: Option<BastionContext>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -70,6 +83,16 @@ pub enum SshEvent {
     OsDetected {
         host_id: u64,
         os: HostOs,
+    },
+    SessionReady {
+        tab_id: u64,
+        host_id: u64,
+    },
+    BastionState {
+        tab_id: u64,
+        phase: BastionPhase,
+        reason: Option<String>,
+        paused: bool,
     },
     HostKey {
         tab_id: u64,
@@ -209,6 +232,8 @@ enum SshCommand {
     StopTunnel {
         tunnel_id: u64,
     },
+    BastionResume,
+    BastionCancel,
     RenameEntry {
         old_path: String,
         new_path: String,
@@ -254,10 +279,11 @@ impl SshManager {
         self.known_hosts.insert(host_key, fingerprint);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn open_terminal(
         &mut self,
         tab_id: u64,
-        host: Host,
+        plan: SessionPlan,
         auth: SshAuthMaterial,
         jump: Option<JumpConnection>,
         cols: u32,
@@ -265,7 +291,7 @@ impl SshManager {
     ) -> Result<(), String> {
         self.start_session(
             tab_id,
-            host,
+            plan,
             auth,
             jump,
             SshMode::Terminal {
@@ -282,7 +308,20 @@ impl SshManager {
         auth: SshAuthMaterial,
         jump: Option<JumpConnection>,
     ) -> Result<(), String> {
-        self.start_session(tab_id, host, auth, jump, SshMode::Sftp)
+        let plan = SessionPlan {
+            target: host.clone(),
+            transport: host,
+            bastion: None,
+        };
+        self.start_session(tab_id, plan, auth, jump, SshMode::Sftp)
+    }
+
+    pub fn resume_bastion(&self, tab_id: u64) -> bool {
+        self.send(tab_id, SshCommand::BastionResume)
+    }
+
+    pub fn cancel_bastion(&self, tab_id: u64) -> bool {
+        self.send(tab_id, SshCommand::BastionCancel)
     }
 
     pub fn open_local_terminal(
@@ -314,13 +353,19 @@ impl SshManager {
     fn start_session(
         &mut self,
         tab_id: u64,
-        host: Host,
+        plan: SessionPlan,
         auth: SshAuthMaterial,
         jump: Option<JumpConnection>,
         mode: SshMode,
     ) -> Result<(), String> {
-        let host_id = host.id;
-        let host_key = host_key_name(&host);
+        let SessionPlan {
+            target,
+            transport,
+            bastion,
+        } = plan;
+        let host_id = target.id;
+        let bastion_kind = transport.bastion_kind;
+        let host_key = host_key_name(&transport);
         let expected_host_key = self.known_hosts.get(&host_key).cloned();
         let jump = jump.map(|connection| {
             let host_key = host_key_name(&connection.host);
@@ -354,7 +399,10 @@ impl SshManager {
                 };
                 runtime.block_on(run_worker(WorkerRequest {
                     tab_id,
-                    host,
+                    target,
+                    transport,
+                    bastion,
+                    bastion_kind,
                     host_key,
                     expected_host_key,
                     auth,
@@ -900,10 +948,23 @@ struct Worker {
     session: client::Handle<ClientHandler>,
     _jump_session: Option<client::Handle<ClientHandler>>,
     terminal_writer: Option<ChannelWriteHalf<client::Msg>>,
+    terminal_output: Option<tokio_mpsc::UnboundedReceiver<Vec<u8>>>,
     sftp: Option<Arc<SftpSession>>,
     home: String,
     tunnels: HashMap<u64, TunnelRuntime>,
     remote_forwards: Arc<Mutex<HashMap<u16, RemoteForwardTarget>>>,
+    bastion_driver: Option<Box<dyn BastionDriver>>,
+    bastion_context: Option<BastionContext>,
+    bastion: Option<BastionRuntime>,
+}
+
+struct BastionRuntime {
+    driver: Box<dyn BastionDriver>,
+    context: BastionContext,
+    parser: vt100::Parser,
+    dirty: bool,
+    paused: bool,
+    last_activity: Instant,
 }
 
 enum TunnelRuntime {
@@ -925,7 +986,10 @@ struct PreparedJump {
 
 struct WorkerRequest {
     tab_id: u64,
-    host: Host,
+    target: Host,
+    transport: Host,
+    bastion: Option<BastionContext>,
+    bastion_kind: BastionKind,
     host_key: String,
     expected_host_key: Option<String>,
     auth: SshAuthMaterial,
@@ -939,7 +1003,10 @@ struct WorkerRequest {
 async fn run_worker(request: WorkerRequest) {
     let WorkerRequest {
         tab_id,
-        host,
+        target,
+        transport,
+        bastion,
+        bastion_kind,
         host_key,
         expected_host_key,
         auth,
@@ -949,7 +1016,7 @@ async fn run_worker(request: WorkerRequest) {
         events,
         sftp_sessions,
     } = request;
-    let host_id = host.id;
+    let host_id = target.id;
     let started = Instant::now();
     let remote_forwards: Arc<Mutex<HashMap<u16, RemoteForwardTarget>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -962,15 +1029,15 @@ async fn run_worker(request: WorkerRequest) {
     };
     let config = Arc::new(client::Config {
         client_id: russh::SshId::Standard(std::borrow::Cow::Borrowed("SSH-2.0-RShell_0.1")),
-        keepalive_interval: (host.keep_alive > 0)
-            .then_some(Duration::from_secs(u64::from(host.keep_alive))),
+        keepalive_interval: (transport.keep_alive > 0)
+            .then_some(Duration::from_secs(u64::from(transport.keep_alive))),
         keepalive_max: 3,
         nodelay: true,
         ..Default::default()
     });
 
     let (mut session, jump_session) =
-        match connect_session(config, &host, handler, jump, events.clone(), tab_id).await {
+        match connect_session(config, &transport, handler, jump, events.clone(), tab_id).await {
             Ok(pair) => pair,
             Err(message) => {
                 let _ = events.send(SshEvent::ConnectFailed {
@@ -982,7 +1049,7 @@ async fn run_worker(request: WorkerRequest) {
             }
         };
 
-    if let Err(error) = authenticate(&mut session, &host, auth).await {
+    if let Err(error) = authenticate(&mut session, &transport, auth).await {
         let _ = events.send(SshEvent::ConnectFailed {
             tab_id,
             host_id,
@@ -998,18 +1065,28 @@ async fn run_worker(request: WorkerRequest) {
         latency_ms,
     });
 
+    let bastion_enabled = bastion.is_some();
+    let bastion_driver = if bastion_enabled {
+        bastion::driver_for(bastion_kind)
+    } else {
+        None
+    };
     let mut worker = Worker {
         tab_id,
-        host,
+        host: target,
         events: events.clone(),
         sftp_sessions,
         session,
         _jump_session: jump_session,
         terminal_writer: None,
+        terminal_output: None,
         sftp: None,
         home: "/".to_owned(),
         tunnels: HashMap::new(),
         remote_forwards,
+        bastion_driver,
+        bastion_context: bastion,
+        bastion: None,
     };
 
     let initial = match mode {
@@ -1025,13 +1102,30 @@ async fn run_worker(request: WorkerRequest) {
         return;
     }
 
+    if let Some(runtime) = worker.bastion.as_mut() {
+        if matches!(
+            bastion_kind,
+            BastionKind::Manual | BastionKind::QiAnXin | BastionKind::H3c
+        ) {
+            runtime.paused = true;
+            let _ = events.send(SshEvent::BastionState {
+                tab_id,
+                phase: BastionPhase::Manual,
+                reason: None,
+                paused: false,
+            });
+            let _ = events.send(SshEvent::SessionReady { tab_id, host_id });
+        }
+    }
+
     // Re-check the ambiguous families as well: Deepin, UOS and Kylin often
     // advertise a debian/ubuntu ID_LIKE, so older detections may have stored
     // them as Debian or Ubuntu before those distributions were recognized.
-    let needs_os_detection = matches!(
-        worker.host.os,
-        HostOs::Unknown | HostOs::Linux | HostOs::Debian | HostOs::Ubuntu
-    );
+    let needs_os_detection = !bastion_enabled
+        && matches!(
+            worker.host.os,
+            HostOs::Unknown | HostOs::Linux | HostOs::Debian | HostOs::Ubuntu
+        );
     if needs_os_detection {
         if let Ok(Some(os)) = tokio::time::timeout(Duration::from_secs(6), worker.detect_os()).await
         {
@@ -1043,11 +1137,37 @@ async fn run_worker(request: WorkerRequest) {
     let mut latency_timer = tokio::time::interval(Duration::from_secs(15));
     latency_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     latency_timer.tick().await;
+    let mut terminal_output = worker.terminal_output.take();
+    let mut bastion_tick = tokio::time::interval(Duration::from_millis(100));
+    bastion_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    bastion_tick.tick().await;
     loop {
         let command = tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else { break };
                 command
+            }
+            data = async {
+                match terminal_output.as_mut() {
+                    Some(receiver) => receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match data {
+                    Some(data) => {
+                        if let Some(runtime) = worker.bastion.as_mut() {
+                            runtime.parser.process(&data);
+                            runtime.dirty = true;
+                            runtime.last_activity = Instant::now();
+                        }
+                    }
+                    None => terminal_output = None,
+                }
+                continue;
+            }
+            _ = bastion_tick.tick() => {
+                worker.poll_bastion().await;
+                continue;
             }
             _ = latency_timer.tick() => {
                 let probe = Instant::now();
@@ -1090,15 +1210,70 @@ async fn run_worker(request: WorkerRequest) {
         };
         match command {
             SshCommand::Input(data) => {
+                if let Some(runtime) = worker.bastion.as_mut() {
+                    if !runtime.paused
+                        && matches!(
+                            runtime.driver.phase(),
+                            BastionPhase::WaitingForAsset
+                                | BastionPhase::WaitingForUsername
+                                | BastionPhase::WaitingForPassword
+                                | BastionPhase::WaitingForShell
+                        )
+                    {
+                        let reason = "Manual input paused automatic login".to_owned();
+                        runtime.paused = true;
+                        let action = runtime.driver.force_pause(&reason);
+                        if let DriverAction::Pause { phase, reason } = action {
+                            let _ = worker.events.send(SshEvent::BastionState {
+                                tab_id,
+                                phase,
+                                reason: Some(reason),
+                                paused: true,
+                            });
+                        }
+                    }
+                }
                 if let Some(writer) = &worker.terminal_writer {
                     let _ = writer.data_bytes(data).await;
                 }
             }
             SshCommand::Resize { cols, rows } => {
+                if let Some(runtime) = worker.bastion.as_mut() {
+                    runtime.parser.screen_mut().set_size(
+                        rows.clamp(8, u32::from(u16::MAX)) as u16,
+                        cols.clamp(20, u32::from(u16::MAX)) as u16,
+                    );
+                }
                 if let Some(writer) = &worker.terminal_writer {
                     let _ = writer
                         .window_change(cols, rows, cols.saturating_mul(8), rows.saturating_mul(17))
                         .await;
+                }
+            }
+            SshCommand::BastionResume => {
+                if let Some(runtime) = worker.bastion.as_mut() {
+                    runtime.paused = false;
+                    runtime.dirty = true;
+                    runtime.last_activity = Instant::now();
+                    let phase = runtime.driver.resume();
+                    let _ = worker.events.send(SshEvent::BastionState {
+                        tab_id,
+                        phase,
+                        reason: None,
+                        paused: false,
+                    });
+                }
+            }
+            SshCommand::BastionCancel => {
+                if let Some(runtime) = worker.bastion.as_mut() {
+                    runtime.paused = true;
+                    runtime.driver.cancel();
+                    let _ = worker.events.send(SshEvent::BastionState {
+                        tab_id,
+                        phase: BastionPhase::Cancelled,
+                        reason: None,
+                        paused: true,
+                    });
                 }
             }
             SshCommand::ListRemote(path) => {
@@ -1512,6 +1687,87 @@ async fn connect_session(
 }
 
 impl Worker {
+    async fn poll_bastion(&mut self) {
+        let Some(runtime) = self.bastion.as_mut() else {
+            return;
+        };
+        if runtime.paused {
+            return;
+        }
+        let quiet_for = runtime.last_activity.elapsed();
+        if runtime.dirty && quiet_for >= Duration::from_millis(150) {
+            runtime.dirty = false;
+            let action = {
+                let screen = ScreenView::new(runtime.parser.screen());
+                runtime.driver.next_action(&screen, &runtime.context)
+            };
+            match action {
+                DriverAction::Send { bytes, next } => {
+                    runtime.last_activity = Instant::now();
+                    if let Some(writer) = &self.terminal_writer {
+                        let _ = writer.data_bytes(bytes).await;
+                    }
+                    let _ = self.events.send(SshEvent::BastionState {
+                        tab_id: self.tab_id,
+                        phase: next,
+                        reason: None,
+                        paused: false,
+                    });
+                }
+                DriverAction::Wait => {}
+                DriverAction::Ready => {
+                    runtime.paused = true;
+                    let _ = self.events.send(SshEvent::BastionState {
+                        tab_id: self.tab_id,
+                        phase: BastionPhase::Ready,
+                        reason: None,
+                        paused: false,
+                    });
+                    let _ = self.events.send(SshEvent::SessionReady {
+                        tab_id: self.tab_id,
+                        host_id: self.host.id,
+                    });
+                }
+                DriverAction::Pause { phase, reason } => {
+                    runtime.paused = true;
+                    let _ = self.events.send(SshEvent::BastionState {
+                        tab_id: self.tab_id,
+                        phase,
+                        reason: Some(reason),
+                        paused: true,
+                    });
+                }
+                DriverAction::Manual { reason } => {
+                    runtime.paused = true;
+                    let _ = self.events.send(SshEvent::BastionState {
+                        tab_id: self.tab_id,
+                        phase: BastionPhase::Manual,
+                        reason: Some(reason),
+                        paused: false,
+                    });
+                    let _ = self.events.send(SshEvent::SessionReady {
+                        tab_id: self.tab_id,
+                        host_id: self.host.id,
+                    });
+                }
+            }
+            return;
+        }
+        if quiet_for >= Duration::from_secs(8) {
+            let reason = "Timed out waiting for the bastion menu".to_owned();
+            runtime.paused = true;
+            let action = runtime.driver.force_pause(&reason);
+            if let DriverAction::Pause { phase, reason } = action {
+                let _ = self.events.send(SshEvent::BastionState {
+                    tab_id: self.tab_id,
+                    phase,
+                    reason: Some(reason),
+                    paused: true,
+                });
+            }
+        }
+    }
+
     async fn stop_tunnel(&mut self, tunnel_id: u64) {
         match self.tunnels.remove(&tunnel_id) {
             Some(TunnelRuntime::Listener(handle)) => handle.abort(),
@@ -1588,6 +1844,36 @@ impl Worker {
 
         let (mut reader, writer) = channel.split();
         self.terminal_writer = Some(writer);
+        let (bastion_tx, bastion_rx) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
+        let bastion_feed = if self.bastion_driver.is_some() {
+            Some(bastion_tx)
+        } else {
+            None
+        };
+        if bastion_feed.is_some() {
+            self.terminal_output = Some(bastion_rx);
+        }
+        if let Some(driver) = self.bastion_driver.take() {
+            let context = self.bastion_context.take().unwrap_or(BastionContext {
+                asset_selector: String::new(),
+                target_user: String::new(),
+                target_password: String::new(),
+                ready_pattern: None,
+            });
+            let mut parser = vt100::Parser::new(rows.clamp(8, u32::from(u16::MAX)) as u16, cols.clamp(20, u32::from(u16::MAX)) as u16, 0);
+            parser.screen_mut().set_size(
+                rows.clamp(8, u32::from(u16::MAX)) as u16,
+                cols.clamp(20, u32::from(u16::MAX)) as u16,
+            );
+            self.bastion = Some(BastionRuntime {
+                driver,
+                context,
+                parser,
+                dirty: true,
+                paused: false,
+                last_activity: Instant::now(),
+            });
+        }
         let events = self.events.clone();
         let tab_id = self.tab_id;
         let host_id = self.host.id;
@@ -1596,6 +1882,9 @@ impl Worker {
             while let Some(message) = reader.wait().await {
                 match message {
                     ChannelMsg::Data { data } => {
+                        if let Some(feed) = &bastion_feed {
+                            let _ = feed.send(data.to_vec());
+                        }
                         if events
                             .send(SshEvent::TerminalData {
                                 tab_id,
@@ -1607,6 +1896,9 @@ impl Worker {
                         }
                     }
                     ChannelMsg::ExtendedData { data, .. } => {
+                        if let Some(feed) = &bastion_feed {
+                            let _ = feed.send(data.to_vec());
+                        }
                         if events
                             .send(SshEvent::TerminalData {
                                 tab_id,
@@ -2700,6 +2992,351 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct BastionServer {
+        lines: Arc<std::sync::Mutex<Vec<String>>>,
+        buffers: Arc<std::sync::Mutex<HashMap<ChannelId, Vec<u8>>>>,
+        stages: Arc<std::sync::Mutex<HashMap<ChannelId, u8>>>,
+    }
+
+    impl BastionServer {
+        fn prompt(session: &mut ServerSession, channel: ChannelId, text: &str) {
+            let mut data = b"\x1b[2J\x1b[H".to_vec();
+            data.extend_from_slice(text.as_bytes());
+            let _ = session.data(channel, data);
+        }
+
+        fn stage(&self, channel: ChannelId) -> u8 {
+            self.stages
+                .lock()
+                .map(|stages| stages.get(&channel).copied().unwrap_or(0))
+                .unwrap_or(0)
+        }
+
+        fn set_stage(&self, channel: ChannelId, stage: u8) {
+            if let Ok(mut stages) = self.stages.lock() {
+                stages.insert(channel, stage);
+            }
+        }
+    }
+
+    impl server::Handler for BastionServer {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<Msg>,
+            reply: server::ChannelOpenHandle,
+            _session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            self.set_stage(channel.id(), 0);
+            Ok(())
+        }
+
+        async fn pty_request(
+            &mut self,
+            channel: ChannelId,
+            _term: &str,
+            _col_width: u32,
+            _row_height: u32,
+            _pix_width: u32,
+            _pix_height: u32,
+            _modes: &[(russh::Pty, u32)],
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            let _ = session.channel_success(channel);
+            Ok(())
+        }
+
+        async fn shell_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            let _ = session.channel_success(channel);
+            Self::prompt(session, channel, "请选择资产: ");
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            let Ok(mut buffers) = self.buffers.lock() else {
+                return Ok(());
+            };
+            let buffer = buffers.entry(channel).or_default();
+            buffer.extend_from_slice(data);
+            while let Some(position) = buffer
+                .iter()
+                .position(|byte| *byte == b'\r' || *byte == b'\n')
+            {
+                let line = buffer.drain(..=position).collect::<Vec<_>>();
+                let line = String::from_utf8_lossy(&line).trim().to_owned();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(mut lines) = self.lines.lock() {
+                    lines.push(line.clone());
+                }
+                let stage = self.stage(channel);
+                match stage {
+                    0 => {
+                        self.set_stage(channel, 1);
+                        Self::prompt(session, channel, "用户名: ");
+                    }
+                    1 => {
+                        self.set_stage(channel, 2);
+                        Self::prompt(session, channel, "密码: ");
+                    }
+                    2 => {
+                        self.set_stage(channel, 3);
+                        if line == "target-pass" {
+                            Self::prompt(session, channel, "root@host:~# ");
+                        } else {
+                            Self::prompt(session, channel, "密码错误\r\n");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn bastion_auto_login_sends_credentials_and_becomes_ready() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = rudimentary_server_config();
+        let server = BastionServer::default();
+        let lines = server.lines.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = server::run_stream(config, stream, server).await;
+        });
+
+        let mut bastion = test_host(addr);
+        bastion.id = 10;
+        bastion.bastion_kind = BastionKind::Sangfor;
+        let mut target = test_host(addr);
+        target.id = 11;
+        target.ip = "192.0.2.10".to_owned();
+        target.port = 22;
+        let plan = SessionPlan {
+            target,
+            transport: bastion,
+            bastion: Some(BastionContext {
+                asset_selector: "asset-42".to_owned(),
+                target_user: "ops".to_owned(),
+                target_password: "target-pass".to_owned(),
+                ready_pattern: None,
+            }),
+        };
+
+        let mut manager = SshManager::new(HashMap::new());
+        manager
+            .open_terminal(
+                1,
+                plan,
+                SshAuthMaterial::Password("secret".to_owned()),
+                None,
+                80,
+                24,
+            )
+            .unwrap();
+
+        let mut ready = false;
+        let mut phases = Vec::new();
+        let mut output = Vec::new();
+        for _ in 0..240 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            for event in manager.drain_events() {
+                match event {
+                    SshEvent::BastionState {
+                        phase,
+                        paused,
+                        reason,
+                        ..
+                    } => {
+                        assert!(!paused, "bastion paused: {reason:?}");
+                        phases.push(phase);
+                    }
+                    SshEvent::SessionReady { host_id, .. } => {
+                        assert_eq!(host_id, 11);
+                        ready = true;
+                    }
+                    SshEvent::TerminalData { data, .. } => output.extend(data),
+                    SshEvent::ConnectFailed { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+            if ready {
+                break;
+            }
+        }
+        assert!(ready, "bastion session never became ready");
+        assert!(phases.contains(&BastionPhase::WaitingForUsername));
+        assert!(phases.contains(&BastionPhase::WaitingForPassword));
+        assert!(phases.contains(&BastionPhase::WaitingForShell));
+        let output_text = String::from_utf8_lossy(&output);
+        assert!(output_text.contains("请选择资产"));
+        assert!(output_text.contains("root@host"));
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines, vec!["asset-42", "ops", "target-pass"]);
+        manager.close_tab(1);
+    }
+
+    #[tokio::test]
+    async fn bastion_wrong_password_pauses_without_retry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = rudimentary_server_config();
+        let server = BastionServer::default();
+        let lines = server.lines.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = server::run_stream(config, stream, server).await;
+        });
+
+        let mut bastion = test_host(addr);
+        bastion.id = 10;
+        bastion.bastion_kind = BastionKind::Sangfor;
+        let mut target = test_host(addr);
+        target.id = 11;
+        let plan = SessionPlan {
+            target,
+            transport: bastion,
+            bastion: Some(BastionContext {
+                asset_selector: "asset-42".to_owned(),
+                target_user: "ops".to_owned(),
+                target_password: "wrong-pass".to_owned(),
+                ready_pattern: None,
+            }),
+        };
+
+        let mut manager = SshManager::new(HashMap::new());
+        manager
+            .open_terminal(
+                1,
+                plan,
+                SshAuthMaterial::Password("secret".to_owned()),
+                None,
+                80,
+                24,
+            )
+            .unwrap();
+
+        let mut paused = false;
+        for _ in 0..160 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            for event in manager.drain_events() {
+                match event {
+                    SshEvent::BastionState {
+                        paused: is_paused,
+                        reason,
+                        ..
+                    } => {
+                        if is_paused {
+                            assert!(reason.is_some());
+                            paused = true;
+                        }
+                    }
+                    SshEvent::SessionReady { .. } => {
+                        panic!("wrong password must not become ready");
+                    }
+                    _ => {}
+                }
+            }
+            if paused {
+                break;
+            }
+        }
+        assert!(paused, "wrong password did not pause automatic login");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines, vec!["asset-42", "ops", "wrong-pass"]);
+        manager.close_tab(1);
+    }
+
+    #[tokio::test]
+    async fn bastion_manual_mode_becomes_ready_immediately() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = rudimentary_server_config();
+        let server = BastionServer::default();
+        let lines = server.lines.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = server::run_stream(config, stream, server).await;
+        });
+
+        let mut bastion = test_host(addr);
+        bastion.id = 10;
+        bastion.bastion_kind = BastionKind::Manual;
+        let mut target = test_host(addr);
+        target.id = 11;
+        let plan = SessionPlan {
+            target,
+            transport: bastion,
+            bastion: Some(BastionContext {
+                asset_selector: String::new(),
+                target_user: String::new(),
+                target_password: String::new(),
+                ready_pattern: None,
+            }),
+        };
+
+        let mut manager = SshManager::new(HashMap::new());
+        manager
+            .open_terminal(
+                1,
+                plan,
+                SshAuthMaterial::Password("secret".to_owned()),
+                None,
+                80,
+                24,
+            )
+            .unwrap();
+
+        let mut ready = false;
+        let mut manual = false;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            for event in manager.drain_events() {
+                match event {
+                    SshEvent::SessionReady { host_id, .. } => {
+                        assert_eq!(host_id, 11);
+                        ready = true;
+                    }
+                    SshEvent::BastionState { phase, .. } => {
+                        manual |= phase == BastionPhase::Manual;
+                    }
+                    SshEvent::ConnectFailed { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+            if ready {
+                break;
+            }
+        }
+        assert!(ready, "manual bastion session never became ready");
+        assert!(manual);
+        assert!(lines.lock().unwrap().is_empty());
+        manager.close_tab(1);
+    }
+
     #[tokio::test]
     async fn terminal_pipeline_connects_and_streams_output() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2714,7 +3351,7 @@ mod tests {
         manager
             .open_terminal(
                 1,
-                test_host(addr),
+                direct_plan(test_host(addr)),
                 SshAuthMaterial::Password("secret".to_owned()),
                 None,
                 80,
@@ -2768,7 +3405,7 @@ mod tests {
         manager
             .open_terminal(
                 2,
-                test_host(target_addr),
+                direct_plan(test_host(target_addr)),
                 SshAuthMaterial::Password("secret".to_owned()),
                 Some(JumpConnection {
                     host: test_host(jump_addr),
@@ -3018,6 +3655,14 @@ mod tests {
         assert_eq!(parent_remote_path("/top-level"), "/");
     }
 
+    fn direct_plan(host: Host) -> SessionPlan {
+        SessionPlan {
+            target: host.clone(),
+            transport: host,
+            bastion: None,
+        }
+    }
+
     fn test_host(address: SocketAddr) -> Host {
         Host {
             id: 1,
@@ -3032,6 +3677,10 @@ mod tests {
             secret: "secret".to_owned(),
             gateway: String::new(),
             jump_host_id: None,
+            bastion_kind: crate::domain::BastionKind::Disabled,
+            bastion_id: None,
+            asset_selector: String::new(),
+            ready_pattern: String::new(),
             environment: String::new(),
             note: String::new(),
             startup_command: String::new(),
