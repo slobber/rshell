@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{Read, SeekFrom, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,10 +11,10 @@ use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, ChannelWriteHalf, Disconnect};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::domain::{FileEntry, Host, HostOs, LogLevel};
+use crate::domain::{FileEntry, Host, HostOs, LogLevel, TransferConflict};
 use crate::local_fs;
 
 #[derive(Clone, Debug)]
@@ -62,6 +62,10 @@ pub enum SshEvent {
         tab_id: u64,
         host_id: u64,
         message: String,
+    },
+    Latency {
+        host_id: u64,
+        latency_ms: u32,
     },
     OsDetected {
         host_id: u64,
@@ -147,6 +151,14 @@ pub enum SshEvent {
         transfer_id: u64,
         message: String,
     },
+    TransferSkipped {
+        transfer_id: u64,
+        message: String,
+    },
+    TransferRenamed {
+        transfer_id: u64,
+        destination: String,
+    },
     Notice {
         tab_id: u64,
         level: LogLevel,
@@ -171,12 +183,14 @@ enum SshCommand {
         local_path: String,
         remote_path: String,
         total_bytes: u64,
+        conflict: TransferConflict,
     },
     Download {
         transfer_id: u64,
         remote_path: String,
         local_path: String,
         total_bytes: u64,
+        conflict: TransferConflict,
     },
     SetPermissions {
         path: String,
@@ -393,6 +407,7 @@ impl SshManager {
         self.send(tab_id, SshCommand::SaveRemoteFile { path, content })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upload(
         &self,
         tab_id: u64,
@@ -400,6 +415,7 @@ impl SshManager {
         local_path: String,
         remote_path: String,
         total_bytes: u64,
+        conflict: TransferConflict,
     ) -> bool {
         self.send(
             tab_id,
@@ -408,10 +424,12 @@ impl SshManager {
                 local_path,
                 remote_path,
                 total_bytes,
+                conflict,
             },
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn download(
         &self,
         tab_id: u64,
@@ -419,6 +437,7 @@ impl SshManager {
         remote_path: String,
         local_path: String,
         total_bytes: u64,
+        conflict: TransferConflict,
     ) -> bool {
         self.send(
             tab_id,
@@ -427,10 +446,12 @@ impl SshManager {
                 remote_path,
                 local_path,
                 total_bytes,
+                conflict,
             },
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn copy_remote_to_remote(
         &self,
         transfer_id: u64,
@@ -439,6 +460,7 @@ impl SshManager {
         destination_session_id: u64,
         destination_path: String,
         total_bytes: u64,
+        conflict: TransferConflict,
     ) -> bool {
         let (source, destination) = {
             let Ok(sessions) = self.sftp_sessions.lock() else {
@@ -477,6 +499,7 @@ impl SshManager {
                         source_path,
                         destination_path,
                         total_bytes,
+                        conflict,
                         events.clone(),
                     )
                     .await
@@ -1017,11 +1040,32 @@ async fn run_worker(request: WorkerRequest) {
     }
 
     let (forward_tx, mut forward_rx) = tokio_mpsc::unbounded_channel::<ForwardRequest>();
+    let mut latency_timer = tokio::time::interval(Duration::from_secs(15));
+    latency_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    latency_timer.tick().await;
     loop {
         let command = tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else { break };
                 command
+            }
+            _ = latency_timer.tick() => {
+                let probe = Instant::now();
+                if tokio::time::timeout(
+                    Duration::from_secs(8),
+                    worker.session.send_ping(),
+                )
+                .await
+                .is_ok()
+                {
+                    let latency_ms =
+                        probe.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                    let _ = events.send(SshEvent::Latency {
+                        host_id,
+                        latency_ms,
+                    });
+                }
+                continue;
             }
             Some(request) = forward_rx.recv() => {
                 match worker
@@ -1094,6 +1138,7 @@ async fn run_worker(request: WorkerRequest) {
                 local_path,
                 remote_path,
                 total_bytes,
+                conflict,
             } => {
                 if let Some(sftp) = worker.sftp.clone() {
                     let events = worker.events.clone();
@@ -1104,6 +1149,7 @@ async fn run_worker(request: WorkerRequest) {
                             local_path,
                             remote_path,
                             total_bytes,
+                            conflict,
                             events.clone(),
                         )
                         .await
@@ -1126,6 +1172,7 @@ async fn run_worker(request: WorkerRequest) {
                 remote_path,
                 local_path,
                 total_bytes,
+                conflict,
             } => {
                 if let Some(sftp) = worker.sftp.clone() {
                     let events = worker.events.clone();
@@ -1136,6 +1183,7 @@ async fn run_worker(request: WorkerRequest) {
                             remote_path,
                             local_path,
                             total_bytes,
+                            conflict,
                             events.clone(),
                         )
                         .await
@@ -1942,66 +1990,334 @@ where
     }))
 }
 
+const TRANSFER_ATTEMPTS: u32 = 3;
+
+#[allow(clippy::too_many_arguments)]
 async fn upload_file(
     sftp: Arc<SftpSession>,
     transfer_id: u64,
     local_path: String,
     remote_path: String,
     total_bytes: u64,
+    conflict: TransferConflict,
     events: Sender<SshEvent>,
 ) -> Result<(), String> {
-    let mut local = tokio::fs::File::open(local_fs::resolve(&local_path))
+    let Some(remote_path) =
+        resolve_remote_conflict(&sftp, &remote_path, conflict, transfer_id, &events).await
+    else {
+        return Ok(());
+    };
+    let local_resolved = local_fs::resolve(&local_path);
+    let mut last_error = String::new();
+    for attempt in 0..TRANSFER_ATTEMPTS {
+        if attempt > 0 {
+            let delay = Duration::from_millis(300 * u64::from(attempt));
+            tokio::time::sleep(delay).await;
+        }
+        match upload_attempt(
+            &sftp,
+            &local_resolved,
+            &remote_path,
+            transfer_id,
+            total_bytes,
+            attempt > 0,
+            &events,
+        )
         .await
-        .map_err(|error| format!("Could not open {local_path}: {error}"))?;
-    let mut remote = sftp
-        .create(remote_path.clone())
+        {
+            Ok(()) => {
+                let _ = events.send(SshEvent::TransferDone {
+                    transfer_id,
+                    total_bytes: total_bytes as f64,
+                });
+                return Ok(());
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(format!("{last_error} (gave up after {TRANSFER_ATTEMPTS} attempts)"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_attempt(
+    sftp: &SftpSession,
+    local_path: &std::path::Path,
+    remote_path: &str,
+    transfer_id: u64,
+    total_bytes: u64,
+    resume: bool,
+    events: &Sender<SshEvent>,
+) -> Result<(), String> {
+    let mut local = tokio::fs::File::open(local_path)
         .await
-        .map_err(|error| format!("Could not create {remote_path}: {error}"))?;
-    copy_with_progress(&mut local, &mut remote, transfer_id, total_bytes, &events).await?;
+        .map_err(|error| format!("Could not open {}: {error}", local_path.display()))?;
+    let local_size = local
+        .metadata()
+        .await
+        .map(|metadata| metadata.len())
+        .unwrap_or(total_bytes);
+    let mut offset = 0_u64;
+    if resume {
+        if let Ok(metadata) = sftp.metadata(remote_path).await {
+            offset = metadata
+                .size
+                .unwrap_or(0)
+                .min(local_size)
+                .min(total_bytes);
+        }
+    }
+    let mut remote = if offset > 0 {
+        sftp.open_with_flags(remote_path, OpenFlags::CREATE | OpenFlags::WRITE)
+            .await
+            .map_err(|error| format!("Could not open {remote_path}: {error}"))?
+    } else {
+        sftp.create(remote_path)
+            .await
+            .map_err(|error| format!("Could not create {remote_path}: {error}"))?
+    };
+    if offset > 0 {
+        local
+            .seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|error| format!("Could not seek {}: {error}", local_path.display()))?;
+        remote
+            .seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|error| format!("Could not seek {remote_path}: {error}"))?;
+    }
+    copy_with_progress(
+        &mut local,
+        &mut remote,
+        transfer_id,
+        total_bytes,
+        offset,
+        events,
+    )
+    .await?;
     remote
         .close()
         .await
         .map_err(|error| format!("Could not close {remote_path}: {error}"))?;
-    let _ = events.send(SshEvent::TransferDone {
-        transfer_id,
-        total_bytes: total_bytes as f64,
-    });
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_file(
     sftp: Arc<SftpSession>,
     transfer_id: u64,
     remote_path: String,
     local_path: String,
     total_bytes: u64,
+    conflict: TransferConflict,
     events: Sender<SshEvent>,
 ) -> Result<(), String> {
-    let mut remote = sftp
-        .open(remote_path.clone())
-        .await
-        .map_err(|error| format!("Could not open {remote_path}: {error}"))?;
     let resolved = local_fs::resolve(&local_path);
     if let Some(parent) = resolved.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
-    let mut local = tokio::fs::File::create(&resolved)
+    let Some(destination) =
+        resolve_local_conflict(&resolved, conflict, transfer_id, &events).await
+    else {
+        return Ok(());
+    };
+    let mut last_error = String::new();
+    for attempt in 0..TRANSFER_ATTEMPTS {
+        if attempt > 0 {
+            let delay = Duration::from_millis(300 * u64::from(attempt));
+            tokio::time::sleep(delay).await;
+        }
+        match download_attempt(
+            &sftp,
+            &remote_path,
+            &destination,
+            transfer_id,
+            total_bytes,
+            attempt > 0,
+            &events,
+        )
         .await
-        .map_err(|error| format!("Could not create {}: {error}", resolved.display()))?;
-    copy_with_progress(&mut remote, &mut local, transfer_id, total_bytes, &events).await?;
+        {
+            Ok(()) => {
+                let _ = events.send(SshEvent::TransferDone {
+                    transfer_id,
+                    total_bytes: total_bytes as f64,
+                });
+                return Ok(());
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(format!("{last_error} (gave up after {TRANSFER_ATTEMPTS} attempts)"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_attempt(
+    sftp: &SftpSession,
+    remote_path: &str,
+    local_path: &std::path::Path,
+    transfer_id: u64,
+    total_bytes: u64,
+    resume: bool,
+    events: &Sender<SshEvent>,
+) -> Result<(), String> {
+    let mut remote = sftp
+        .open(remote_path)
+        .await
+        .map_err(|error| format!("Could not open {remote_path}: {error}"))?;
+    let mut offset = 0_u64;
+    if resume {
+        let local_size = tokio::fs::metadata(local_path)
+            .await
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        let remote_size = remote
+            .metadata()
+            .await
+            .ok()
+            .and_then(|metadata| metadata.size)
+            .unwrap_or(0);
+        offset = local_size.min(remote_size).min(total_bytes);
+    }
+    let mut local = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(local_path)
+        .await
+        .map_err(|error| format!("Could not create {}: {error}", local_path.display()))?;
+    local
+        .set_len(offset)
+        .await
+        .map_err(|error| format!("Could not truncate {}: {error}", local_path.display()))?;
+    if offset > 0 {
+        local
+            .seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|error| format!("Could not seek {}: {error}", local_path.display()))?;
+        remote
+            .seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|error| format!("Could not seek {remote_path}: {error}"))?;
+    }
+    copy_with_progress(
+        &mut remote,
+        &mut local,
+        transfer_id,
+        total_bytes,
+        offset,
+        events,
+    )
+    .await?;
     local
         .flush()
         .await
-        .map_err(|error| format!("Could not flush {}: {error}", resolved.display()))?;
-    let _ = events.send(SshEvent::TransferDone {
-        transfer_id,
-        total_bytes: total_bytes as f64,
-    });
+        .map_err(|error| format!("Could not flush {}: {error}", local_path.display()))?;
     Ok(())
 }
 
+async fn resolve_remote_conflict(
+    sftp: &SftpSession,
+    path: &str,
+    conflict: TransferConflict,
+    transfer_id: u64,
+    events: &Sender<SshEvent>,
+) -> Option<String> {
+    if sftp.metadata(path).await.is_err() {
+        return Some(path.to_owned());
+    }
+    match conflict {
+        TransferConflict::Overwrite => Some(path.to_owned()),
+        TransferConflict::Skip => {
+            let _ = events.send(SshEvent::TransferSkipped {
+                transfer_id,
+                message: format!("Skipped existing remote file {path}"),
+            });
+            None
+        }
+        TransferConflict::Rename => {
+            for index in 1..1000 {
+                let candidate = renamed_remote_path(path, index);
+                if sftp.metadata(&candidate).await.is_err() {
+                    let _ = events.send(SshEvent::TransferRenamed {
+                        transfer_id,
+                        destination: candidate.clone(),
+                    });
+                    return Some(candidate);
+                }
+            }
+            let _ = events.send(SshEvent::TransferFailed {
+                transfer_id,
+                message: format!("Could not find a free remote name for {path}"),
+            });
+            None
+        }
+    }
+}
+
+async fn resolve_local_conflict(
+    path: &std::path::Path,
+    conflict: TransferConflict,
+    transfer_id: u64,
+    events: &Sender<SshEvent>,
+) -> Option<std::path::PathBuf> {
+    if tokio::fs::metadata(path).await.is_err() {
+        return Some(path.to_path_buf());
+    }
+    match conflict {
+        TransferConflict::Overwrite => Some(path.to_path_buf()),
+        TransferConflict::Skip => {
+            let _ = events.send(SshEvent::TransferSkipped {
+                transfer_id,
+                message: format!("Skipped existing local file {}", path.display()),
+            });
+            None
+        }
+        TransferConflict::Rename => {
+            for index in 1..1000 {
+                let candidate = renamed_local_path(path, index);
+                if tokio::fs::metadata(&candidate).await.is_err() {
+                    let _ = events.send(SshEvent::TransferRenamed {
+                        transfer_id,
+                        destination: candidate.display().to_string(),
+                    });
+                    return Some(candidate);
+                }
+            }
+            let _ = events.send(SshEvent::TransferFailed {
+                transfer_id,
+                message: format!("Could not find a free local name for {}", path.display()),
+            });
+            None
+        }
+    }
+}
+
+fn renamed_remote_path(path: &str, index: u32) -> String {
+    let (directory, name) = match path.rfind('/') {
+        Some(position) => (&path[..=position], &path[position + 1..]),
+        None => ("", path),
+    };
+    let (stem, extension) = match name.rfind('.') {
+        Some(position) if position > 0 => (&name[..position], &name[position..]),
+        _ => (name, ""),
+    };
+    format!("{directory}{stem} ({index}){extension}")
+}
+
+fn renamed_local_path(path: &std::path::Path, index: u32) -> std::path::PathBuf {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("file");
+    let name = match path.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) => format!("{stem} ({index}).{extension}"),
+        None => format!("{stem} ({index})"),
+    };
+    path.with_file_name(name)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn copy_between_remote(
     source: Arc<SftpSession>,
     destination: Arc<SftpSession>,
@@ -2009,32 +2325,108 @@ async fn copy_between_remote(
     source_path: String,
     destination_path: String,
     total_bytes: u64,
+    conflict: TransferConflict,
     events: Sender<SshEvent>,
 ) -> Result<(), String> {
+    let Some(destination_path) =
+        resolve_remote_conflict(&destination, &destination_path, conflict, transfer_id, &events)
+            .await
+    else {
+        return Ok(());
+    };
+    let mut last_error = String::new();
+    for attempt in 0..TRANSFER_ATTEMPTS {
+        if attempt > 0 {
+            let delay = Duration::from_millis(300 * u64::from(attempt));
+            tokio::time::sleep(delay).await;
+        }
+        match copy_remote_attempt(
+            &source,
+            &destination,
+            &source_path,
+            &destination_path,
+            transfer_id,
+            total_bytes,
+            attempt > 0,
+            &events,
+        )
+        .await
+        {
+            Ok(()) => {
+                let _ = events.send(SshEvent::TransferDone {
+                    transfer_id,
+                    total_bytes: total_bytes as f64,
+                });
+                return Ok(());
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(format!("{last_error} (gave up after {TRANSFER_ATTEMPTS} attempts)"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_remote_attempt(
+    source: &SftpSession,
+    destination: &SftpSession,
+    source_path: &str,
+    destination_path: &str,
+    transfer_id: u64,
+    total_bytes: u64,
+    resume: bool,
+    events: &Sender<SshEvent>,
+) -> Result<(), String> {
     let mut source_file = source
-        .open(source_path.clone())
+        .open(source_path)
         .await
         .map_err(|error| format!("Could not open {source_path}: {error}"))?;
-    let mut destination_file = destination
-        .create(destination_path.clone())
-        .await
-        .map_err(|error| format!("Could not create {destination_path}: {error}"))?;
+    let mut offset = 0_u64;
+    if resume {
+        if let Ok(metadata) = destination.metadata(destination_path).await {
+            let destination_size = metadata.size.unwrap_or(0);
+            let source_size = source_file
+                .metadata()
+                .await
+                .ok()
+                .and_then(|metadata| metadata.size)
+                .unwrap_or(0);
+            offset = destination_size.min(source_size).min(total_bytes);
+        }
+    }
+    let mut destination_file = if offset > 0 {
+        destination
+            .open_with_flags(destination_path, OpenFlags::CREATE | OpenFlags::WRITE)
+            .await
+            .map_err(|error| format!("Could not open {destination_path}: {error}"))?
+    } else {
+        destination
+            .create(destination_path)
+            .await
+            .map_err(|error| format!("Could not create {destination_path}: {error}"))?
+    };
+    if offset > 0 {
+        source_file
+            .seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|error| format!("Could not seek {source_path}: {error}"))?;
+        destination_file
+            .seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|error| format!("Could not seek {destination_path}: {error}"))?;
+    }
     copy_with_progress(
         &mut source_file,
         &mut destination_file,
         transfer_id,
         total_bytes,
-        &events,
+        offset,
+        events,
     )
     .await?;
     destination_file
         .close()
         .await
         .map_err(|error| format!("Could not close {destination_path}: {error}"))?;
-    let _ = events.send(SshEvent::TransferDone {
-        transfer_id,
-        total_bytes: total_bytes as f64,
-    });
     Ok(())
 }
 
@@ -2043,6 +2435,7 @@ async fn copy_with_progress<R, W>(
     writer: &mut W,
     transfer_id: u64,
     total_bytes: u64,
+    offset: u64,
     events: &Sender<SshEvent>,
 ) -> Result<(), String>
 where
@@ -2050,7 +2443,8 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut buffer = vec![0_u8; 64 * 1024];
-    let mut transferred = 0_u64;
+    let mut transferred = offset;
+    let resumed = offset;
     let started = Instant::now();
     let mut last_report = Instant::now();
     loop {
@@ -2073,7 +2467,7 @@ where
                 transfer_id,
                 transferred_bytes: transferred as f64,
                 total_bytes: total_bytes.max(transferred) as f64,
-                speed_bps: transferred as f64 / elapsed,
+                speed_bps: (transferred - resumed) as f64 / elapsed,
             });
         }
     }
@@ -2198,6 +2592,17 @@ mod tests {
 
     use super::*;
     use crate::domain::{AuthKind, ConnectionBackend, HostStatus, KeySource};
+
+    #[test]
+    fn conflict_rename_appends_a_suffix_before_the_extension() {
+        assert_eq!(renamed_remote_path("/srv/app.tar.gz", 1), "/srv/app.tar (1).gz");
+        assert_eq!(renamed_remote_path("/srv/README", 2), "/srv/README (2)");
+        assert_eq!(renamed_remote_path("notes.txt", 1), "notes (1).txt");
+        assert_eq!(
+            renamed_local_path(std::path::Path::new("/tmp/report.pdf"), 3),
+            std::path::PathBuf::from("/tmp/report (3).pdf")
+        );
+    }
 
     #[derive(Clone, Default)]
     struct EchoServer {
@@ -2630,6 +3035,7 @@ mod tests {
             environment: String::new(),
             note: String::new(),
             startup_command: String::new(),
+            env_vars: String::new(),
             color: None,
             keep_alive: 0,
             backend: ConnectionBackend::Ssh,

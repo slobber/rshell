@@ -636,6 +636,7 @@ mod tests {
             environment: "TEST".to_owned(),
             note: String::new(),
             startup_command: String::new(),
+            env_vars: String::new(),
             color: None,
             keep_alive: 30,
             backend,

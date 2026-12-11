@@ -8,6 +8,8 @@ pub(super) fn draw_folder(
     ui: &mut Ui,
     folder: &mut HostFolder,
     depth: usize,
+    index: usize,
+    count: usize,
     ctx: &mut TreeContext,
 ) -> FolderAction {
     let palette = ctx.palette;
@@ -156,6 +158,31 @@ pub(super) fn draw_folder(
         if context_menu_item(
             ui,
             palette,
+            Icon::ArrowUp,
+            crate::i18n::tr(language, "move_up"),
+            "",
+            index > 0,
+            false,
+        ) {
+            action.action.move_up = Some(TreeItem::Folder(folder.id));
+            ui.close();
+        }
+        if context_menu_item(
+            ui,
+            palette,
+            Icon::ArrowDown,
+            crate::i18n::tr(language, "move_down"),
+            "",
+            index + 1 < count,
+            false,
+        ) {
+            action.action.move_down = Some(TreeItem::Folder(folder.id));
+            ui.close();
+        }
+        context_menu_separator(ui, palette);
+        if context_menu_item(
+            ui,
+            palette,
             Icon::Trash,
             crate::i18n::tr(language, "delete"),
             "",
@@ -172,14 +199,16 @@ pub(super) fn draw_folder(
         }
     }
     if folder.expanded || !search.is_empty() {
-        for host in &folder.hosts {
+        let host_count = folder.hosts.len();
+        for (host_index, host) in folder.hosts.iter().enumerate() {
             if host_matches(host, search) {
-                let host_action = draw_host(ui, host, depth + 1, ctx);
+                let host_action = draw_host(ui, host, depth + 1, host_index, host_count, ctx);
                 merge_action(&mut action.action, host_action);
             }
         }
-        for child in &mut folder.children {
-            let child_action = draw_folder(ui, child, depth + 1, ctx);
+        let child_count = folder.children.len();
+        for (child_index, child) in folder.children.iter_mut().enumerate() {
+            let child_action = draw_folder(ui, child, depth + 1, child_index, child_count, ctx);
             action.visible |= child_action.visible;
             action.changed |= child_action.changed;
             merge_action(&mut action.action, child_action.action);
@@ -199,6 +228,8 @@ pub(super) fn draw_host(
     ui: &mut Ui,
     host: &Host,
     depth: usize,
+    index: usize,
+    count: usize,
     ctx: &mut TreeContext,
 ) -> HostTreeAction {
     let palette = ctx.palette;
@@ -401,6 +432,31 @@ pub(super) fn draw_host(
         if context_menu_item(
             ui,
             palette,
+            Icon::ArrowUp,
+            crate::i18n::tr(language, "move_up"),
+            "",
+            index > 0,
+            false,
+        ) {
+            action.move_up = Some(TreeItem::Host(host.id));
+            ui.close();
+        }
+        if context_menu_item(
+            ui,
+            palette,
+            Icon::ArrowDown,
+            crate::i18n::tr(language, "move_down"),
+            "",
+            index + 1 < count,
+            false,
+        ) {
+            action.move_down = Some(TreeItem::Host(host.id));
+            ui.close();
+        }
+        context_menu_separator(ui, palette);
+        if context_menu_item(
+            ui,
+            palette,
             Icon::Trash,
             crate::i18n::tr(language, "delete"),
             "",
@@ -426,6 +482,8 @@ pub(super) fn merge_action(target: &mut HostTreeAction, source: HostTreeAction) 
     target.delete_host = source.delete_host.or(target.delete_host);
     target.delete_folder = source.delete_folder.or(target.delete_folder);
     target.move_item = source.move_item.or(target.move_item);
+    target.move_up = source.move_up.or(target.move_up);
+    target.move_down = source.move_down.or(target.move_down);
     target.changed |= source.changed;
 }
 

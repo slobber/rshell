@@ -103,6 +103,7 @@ impl Persistence {
                     environment TEXT NOT NULL DEFAULT '',
                     note TEXT NOT NULL DEFAULT '',
                     startup_command TEXT NOT NULL DEFAULT '',
+                    env_vars TEXT NOT NULL DEFAULT '',
                     color TEXT,
                     keep_alive INTEGER NOT NULL DEFAULT 30,
                     backend_type TEXT NOT NULL DEFAULT 'ssh',
@@ -186,6 +187,7 @@ impl Persistence {
         self.ensure_column("hosts", "color", "TEXT")?;
         self.ensure_column("hosts", "note", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("hosts", "startup_command", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column("hosts", "env_vars", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("hosts", "jump_host_id", "INTEGER")?;
         self.conn
             .execute_batch("PRAGMA user_version = 6;")
@@ -335,6 +337,10 @@ impl Persistence {
     pub fn clear_session_logs(&mut self) -> Result<(), String> {
         session_logs::clear(&mut self.conn)
     }
+
+    pub fn delete_session_logs_before(&mut self, cutoff: i64) -> Result<usize, String> {
+        session_logs::delete_before(&mut self.conn, cutoff)
+    }
 }
 
 #[cfg(test)]
@@ -372,6 +378,7 @@ mod tests {
             environment: "TEST".to_owned(),
             note: "production database\nrestart carefully".to_owned(),
             startup_command: "cd /srv && tmux attach".to_owned(),
+            env_vars: "EDITOR=vim\nTZ=UTC".to_owned(),
             color: Some([255, 0, 128]),
             keep_alive: 30,
             backend: ConnectionBackend::Ssh,
@@ -404,6 +411,79 @@ mod tests {
         assert_eq!(loaded[0].hosts[0].color, Some([255, 0, 128]));
         assert_eq!(loaded[0].hosts[0].jump_host_id, Some(7));
         assert_eq!(loaded[0].hosts[0].startup_command, "cd /srv && tmux attach");
+        assert_eq!(loaded[0].hosts[0].env_vars, "EDITOR=vim\nTZ=UTC");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn nested_folder_and_host_order_survives_reload() {
+        fn host(id: u64, folder_id: u64, name: &str) -> Host {
+            Host {
+                id,
+                folder_id,
+                name: name.to_owned(),
+                ip: "10.0.0.2".to_owned(),
+                port: 22,
+                user: String::new(),
+                auth: AuthKind::Password,
+                key_source: KeySource::FileSystem,
+                key_id: None,
+                secret: String::new(),
+                gateway: String::new(),
+                jump_host_id: None,
+                environment: String::new(),
+                note: String::new(),
+                startup_command: String::new(),
+                env_vars: String::new(),
+                color: None,
+                keep_alive: 30,
+                backend: ConnectionBackend::Ssh,
+                os: crate::domain::HostOs::Linux,
+                wsl_distro: None,
+                status: HostStatus::Offline,
+                latency_ms: None,
+                rdp_mode: RdpConnectionMode::Auto,
+                credentials_unavailable: false,
+            }
+        }
+
+        let unique = format!(
+            "rshell-order-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let path = std::env::temp_dir().join(unique).join("test.db");
+        let cipher = DataCipher::new([5u8; 32]);
+        let mut root = HostFolder::new(1, "root");
+        root.hosts.push(host(5, 1, "host-b"));
+        root.hosts.push(host(4, 1, "host-a"));
+        let mut second = HostFolder::new(3, "second");
+        second.parent_id = Some(1);
+        let mut first = HostFolder::new(2, "first");
+        first.parent_id = Some(1);
+        root.children = vec![second, first];
+        {
+            let mut persistence = Persistence::open(&path).unwrap();
+            persistence.save_host_tree(&[root], &cipher).unwrap();
+        }
+        let persistence = Persistence::open(&path).unwrap();
+        let loaded = persistence.load_host_tree(&cipher).unwrap();
+        assert_eq!(
+            loaded[0]
+                .hosts
+                .iter()
+                .map(|host| host.id)
+                .collect::<Vec<_>>(),
+            vec![5, 4]
+        );
+        assert_eq!(
+            loaded[0]
+                .children
+                .iter()
+                .map(|folder| folder.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["second", "first"]
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -433,6 +513,7 @@ mod tests {
             environment: "TEST".to_owned(),
             note: String::new(),
             startup_command: String::new(),
+            env_vars: String::new(),
             color: None,
             keep_alive: 30,
             backend: ConnectionBackend::Rdp,

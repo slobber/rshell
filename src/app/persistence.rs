@@ -85,6 +85,9 @@ pub(super) fn apply_settings_map(settings: &mut AppSettings, values: &HashMap<St
     if let Some(value) = values.get("session_logging") {
         settings.session_logging = value == "true";
     }
+    if let Some(value) = values.get("session_log_retention_days") {
+        settings.session_log_retention_days = value.parse::<u32>().unwrap_or(0).min(3650);
+    }
     if let Some(value) = values.get("auto_reconnect") {
         settings.auto_reconnect = value != "false";
     }
@@ -105,6 +108,9 @@ pub(super) fn apply_settings_map(settings: &mut AppSettings, values: &HashMap<St
     }
     if let Some(value) = values.get("middle_click_paste") {
         settings.middle_click_paste = value != "false";
+    }
+    if let Some(value) = values.get("transfer_conflict") {
+        settings.transfer_conflict = crate::domain::TransferConflict::parse(value);
     }
     for action in ShortcutAction::ALL {
         if let Some(value) = values.get(&format!("shortcut.{}", action.key())) {
@@ -196,6 +202,10 @@ fn settings_map(settings: &AppSettings) -> HashMap<String, String> {
             settings.session_logging.to_string(),
         ),
         (
+            "session_log_retention_days".to_owned(),
+            settings.session_log_retention_days.to_string(),
+        ),
+        (
             "auto_reconnect".to_owned(),
             settings.auto_reconnect.to_string(),
         ),
@@ -222,6 +232,10 @@ fn settings_map(settings: &AppSettings) -> HashMap<String, String> {
         (
             "middle_click_paste".to_owned(),
             settings.middle_click_paste.to_string(),
+        ),
+        (
+            "transfer_conflict".to_owned(),
+            settings.transfer_conflict.as_str().to_owned(),
         ),
     ]);
     for action in ShortcutAction::ALL {

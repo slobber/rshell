@@ -51,6 +51,33 @@ pub(super) fn session_logs_window(
                 if secondary_button(ui, palette, tr(lang, "open_log_folder")).clicked() {
                     let _ = crate::session_log::open_directory(app.session_log.directory());
                 }
+                if secondary_button(ui, palette, tr(lang, "session_log_export")).clicked()
+                    && !app.session_log_results.is_empty()
+                {
+                    let file_name = format!(
+                        "rshell-session-logs-{}.csv",
+                        chrono::Local::now().format("%Y%m%d-%H%M%S")
+                    );
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title(tr(lang, "session_log_export"))
+                        .set_file_name(file_name)
+                        .add_filter("CSV", &["csv"])
+                        .save_file()
+                    {
+                        match crate::session_log::export_csv(&app.session_log_results, &path) {
+                            Ok(()) => {
+                                let message = tr(lang, "session_log_exported")
+                                    .replace("{count}", &app.session_log_results.len().to_string());
+                                app.toast(message);
+                            }
+                            Err(error) => {
+                                let message = tr(lang, "session_log_export_failed")
+                                    .replace("{error}", &error);
+                                app.toast(message);
+                            }
+                        }
+                    }
+                }
             });
             ui.add_space(2.0);
             ui.label(

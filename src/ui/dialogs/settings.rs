@@ -1,5 +1,6 @@
 use super::common::remember_label;
 use super::*;
+use crate::domain::TransferConflict;
 use crate::ui::components::icon_button;
 use crate::ui::text_input::TextInput;
 use std::time::{Duration, Instant};
@@ -558,6 +559,26 @@ fn session_settings(
                 let _ = crate::session_log::open_directory(app.session_log.directory());
             }
         });
+        settings_row(ui, palette, tr(lang, "session_log_retention"), |ui| {
+            let mut days = app.settings.session_log_retention_days as i32;
+            if ui
+                .add_sized(
+                    [96.0, 26.0],
+                    egui::DragValue::new(&mut days).range(0..=3650).speed(1),
+                )
+                .changed()
+            {
+                app.settings.session_log_retention_days = days.max(0) as u32;
+                changes.terminal_settings_changed = true;
+                app.apply_session_log_retention();
+            }
+            ui.label(
+                RichText::new(if lang == Language::ZhCn { "天" } else { "days" })
+                    .size(13.0)
+                    .color(palette.muted),
+            );
+        });
+        settings_note(ui, palette, tr(lang, "session_log_retention_hint"));
         settings_note(ui, palette, tr(lang, "session_logging_hint"));
     });
 
@@ -575,6 +596,41 @@ fn session_settings(
             }
         }
         settings_note(ui, palette, tr(lang, "auto_reconnect_hint"));
+    });
+
+    settings_group(ui, palette, tr(lang, "transfer_conflict"), |ui| {
+        settings_row(ui, palette, tr(lang, "transfer_conflict_mode"), |ui| {
+            let previous = app.settings.transfer_conflict;
+            ComboBox::from_id_salt("transfer_conflict_mode")
+                .icon(combo_icon)
+                .selected_text(match app.settings.transfer_conflict {
+                    TransferConflict::Overwrite => tr(lang, "transfer_conflict_overwrite"),
+                    TransferConflict::Skip => tr(lang, "transfer_conflict_skip"),
+                    TransferConflict::Rename => tr(lang, "transfer_conflict_rename"),
+                })
+                .width(180.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut app.settings.transfer_conflict,
+                        TransferConflict::Overwrite,
+                        tr(lang, "transfer_conflict_overwrite"),
+                    );
+                    ui.selectable_value(
+                        &mut app.settings.transfer_conflict,
+                        TransferConflict::Skip,
+                        tr(lang, "transfer_conflict_skip"),
+                    );
+                    ui.selectable_value(
+                        &mut app.settings.transfer_conflict,
+                        TransferConflict::Rename,
+                        tr(lang, "transfer_conflict_rename"),
+                    );
+                });
+            if app.settings.transfer_conflict != previous {
+                changes.terminal_settings_changed = true;
+            }
+        });
+        settings_note(ui, palette, tr(lang, "transfer_conflict_hint"));
     });
 
     settings_group(ui, palette, tr(lang, "command_history"), |ui| {

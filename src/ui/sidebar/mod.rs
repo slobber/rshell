@@ -25,6 +25,8 @@ struct HostTreeAction {
     delete_host: Option<u64>,
     delete_folder: Option<u64>,
     move_item: Option<(TreeItem, u64)>,
+    move_up: Option<TreeItem>,
+    move_down: Option<TreeItem>,
     changed: bool,
 }
 
@@ -148,9 +150,16 @@ fn draw_expanded(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                             selected_item: &mut app.active_tree_item,
                                             rename: &mut app.tree_rename,
                                         };
-                                        for folder in &mut app.hosts {
-                                            let action =
-                                                tree::draw_folder(ui, folder, 0, &mut tree_context);
+                                        let folder_count = app.hosts.len();
+                                        for (index, folder) in app.hosts.iter_mut().enumerate() {
+                                            let action = tree::draw_folder(
+                                                ui,
+                                                folder,
+                                                0,
+                                                index,
+                                                folder_count,
+                                                &mut tree_context,
+                                            );
                                             any_visible |= action.visible;
                                             tree_action.changed |= action.changed;
                                             tree::merge_action(&mut tree_action, action.action);
@@ -204,6 +213,12 @@ fn draw_expanded(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
     }
     if let Some((item, target_folder)) = tree_action.move_item {
         app.move_tree_item(item, target_folder);
+    }
+    if let Some(item) = tree_action.move_up {
+        app.move_tree_item_order(item, -1);
+    }
+    if let Some(item) = tree_action.move_down {
+        app.move_tree_item_order(item, 1);
     }
     if let Some(id) = tree_action.delete_folder {
         app.folder_delete = Some(id);

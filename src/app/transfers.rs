@@ -138,6 +138,7 @@ impl ShellCoreApp {
                 source,
                 file.remote.clone(),
                 file.size,
+                self.settings.transfer_conflict,
             ) {
                 queued += 1;
                 self.log(
@@ -263,9 +264,15 @@ impl ShellCoreApp {
             logged_done: false,
         };
         self.transfers.push(task);
+        let conflict = self.settings.transfer_conflict;
         let accepted = match route {
-            TransferRoute::Upload => self.ssh.upload(tab.id, id, source, destination, size),
-            TransferRoute::Download => self.ssh.download(tab.id, id, source, destination, size),
+            TransferRoute::Upload => {
+                self.ssh.upload(tab.id, id, source, destination, size, conflict)
+            }
+            TransferRoute::Download => {
+                self.ssh
+                    .download(tab.id, id, source, destination, size, conflict)
+            }
             TransferRoute::Remote {
                 source_session_id,
                 destination_session_id,
@@ -276,6 +283,7 @@ impl ShellCoreApp {
                 destination_session_id,
                 destination,
                 size,
+                conflict,
             ),
         };
         if !accepted {

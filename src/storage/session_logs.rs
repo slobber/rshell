@@ -121,6 +121,15 @@ pub fn clear(connection: &mut Connection) -> Result<(), String> {
     Ok(())
 }
 
+pub fn delete_before(connection: &mut Connection, cutoff: i64) -> Result<usize, String> {
+    connection
+        .execute(
+            "DELETE FROM session_logs WHERE created_at < ?1",
+            params![cutoff],
+        )
+        .map_err(|error| error.to_string())
+}
+
 fn like_pattern(query: &str) -> String {
     let mut pattern = String::with_capacity(query.len() + 2);
     pattern.push('%');
@@ -174,6 +183,42 @@ mod tests {
         assert_eq!(hits[0].content, "connection refused");
 
         assert!(search(&connection, "missing", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_before_removes_only_older_entries() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        ensure_schema(&connection).unwrap();
+        let old = Utc::now() - chrono::Duration::days(40);
+        let recent = Utc::now() - chrono::Duration::days(2);
+        append_lines(
+            &mut connection,
+            &[
+                SessionLogRecord {
+                    session_uid: "old".to_owned(),
+                    host_name: "prod-01".to_owned(),
+                    host_ip: "10.0.0.1".to_owned(),
+                    username: "root".to_owned(),
+                    content: "old line".to_owned(),
+                    created_at: old,
+                },
+                SessionLogRecord {
+                    session_uid: "recent".to_owned(),
+                    host_name: "prod-01".to_owned(),
+                    host_ip: "10.0.0.1".to_owned(),
+                    username: "root".to_owned(),
+                    content: "recent line".to_owned(),
+                    created_at: recent,
+                },
+            ],
+        )
+        .unwrap();
+
+        let cutoff = (Utc::now() - chrono::Duration::days(30)).timestamp();
+        assert_eq!(delete_before(&mut connection, cutoff).unwrap(), 1);
+        let remaining = search(&connection, "", 10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].session_uid, "recent");
     }
 
     #[test]

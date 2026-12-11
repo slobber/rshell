@@ -8,7 +8,7 @@ use crate::domain::{
 };
 use crate::ssh::SshEvent;
 
-use super::ShellCoreApp;
+use super::{LatencySample, ShellCoreApp};
 
 impl ShellCoreApp {
     pub(super) fn poll_ssh_events(&mut self, ctx: &egui::Context) {
@@ -60,6 +60,13 @@ impl ShellCoreApp {
                     ..
                 } => {
                     self.connected_hosts.insert(host_id);
+                    self.latency_samples.insert(
+                        host_id,
+                        LatencySample {
+                            last_ms: latency_ms,
+                            jitter_ms: 0,
+                        },
+                    );
                     if self
                         .workspace
                         .find_tab(tab_id)
@@ -84,7 +91,7 @@ impl ShellCoreApp {
                         host.latency_ms = Some(latency_ms);
                     }
                     let mut startup_command = find_host(&self.hosts, host_id)
-                        .map(|host| host.startup_command.clone())
+                        .map(|host| session_script(&host.env_vars, &host.startup_command))
                         .unwrap_or_default();
                     let pending_cd = self
                         .workspace
@@ -117,6 +124,29 @@ impl ShellCoreApp {
                     self.log(LogLevel::Success, message);
                     self.start_auto_tunnels(host_id);
                 }
+                SshEvent::Latency {
+                    host_id,
+                    latency_ms,
+                } => {
+                    let sample = self.latency_samples.entry(host_id).or_insert(LatencySample {
+                        last_ms: latency_ms,
+                        jitter_ms: 0,
+                    });
+                    let previous_jitter = sample.jitter_ms;
+                    let jitter_ms = update_latency_sample(sample, latency_ms);
+                    if let Some(host) = find_host_mut(&mut self.hosts, host_id) {
+                        host.latency_ms = Some(latency_ms);
+                    }
+                    if jitter_ms > JITTER_WARN_MS && previous_jitter <= JITTER_WARN_MS {
+                        let name = find_host(&self.hosts, host_id)
+                            .map(|host| host.name.clone())
+                            .unwrap_or_else(|| format!("host #{host_id}"));
+                        self.log(
+                            LogLevel::Warning,
+                            format!("Network jitter on {name}: ±{jitter_ms} ms."),
+                        );
+                    }
+                }
                 SshEvent::ConnectFailed {
                     tab_id,
                     host_id,
@@ -135,6 +165,7 @@ impl ShellCoreApp {
                     let other_sessions = self.ssh.session_count_for_host(host_id) > 0;
                     if !other_sessions {
                         self.connected_hosts.remove(&host_id);
+                        self.latency_samples.remove(&host_id);
                     }
                     let address = self
                         .hosts
@@ -227,6 +258,7 @@ impl ShellCoreApp {
                     let other_sessions = self.ssh.session_count_for_host(host_id) > 0;
                     if !other_sessions {
                         self.connected_hosts.remove(&host_id);
+                        self.latency_samples.remove(&host_id);
                         if let Some(host) = find_host_mut(&mut self.hosts, host_id) {
                             host.status = HostStatus::Offline;
                             host.latency_ms = None;
@@ -481,6 +513,36 @@ impl ShellCoreApp {
                         self.log(LogLevel::Error, message);
                     }
                 }
+                SshEvent::TransferSkipped {
+                    transfer_id,
+                    message,
+                } => {
+                    if let Some(transfer) = self
+                        .transfers
+                        .iter_mut()
+                        .find(|transfer| transfer.id == transfer_id)
+                    {
+                        transfer.status = TransferStatus::Skipped;
+                        transfer.speed_bps = 0.0;
+                    }
+                    self.log(LogLevel::Warning, message);
+                }
+                SshEvent::TransferRenamed {
+                    transfer_id,
+                    destination,
+                } => {
+                    if let Some(transfer) = self
+                        .transfers
+                        .iter_mut()
+                        .find(|transfer| transfer.id == transfer_id)
+                    {
+                        transfer.destination = destination.clone();
+                    }
+                    self.log(
+                        LogLevel::Transfer,
+                        format!("[SFTP] Destination renamed to {destination}"),
+                    );
+                }
                 SshEvent::TunnelStarted { tunnel_id, local } => {
                     if let Some(tunnel) = self
                         .tunnels
@@ -527,6 +589,16 @@ fn requests_cursor_position(data: &[u8]) -> bool {
     data.windows(4).any(|window| window == b"\x1b[6n")
 }
 
+const JITTER_WARN_MS: u32 = 80;
+
+fn update_latency_sample(sample: &mut LatencySample, latency_ms: u32) -> u32 {
+    let delta = sample.last_ms.abs_diff(latency_ms);
+    let jitter = (sample.jitter_ms.saturating_mul(3) + delta) / 4;
+    sample.last_ms = latency_ms;
+    sample.jitter_ms = jitter;
+    jitter
+}
+
 fn cd_command(cwd: &str) -> String {
     if cwd == "~" {
         return "cd ~".to_owned();
@@ -541,9 +613,47 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+fn session_script(env_vars: &str, startup_command: &str) -> String {
+    let mut lines = env_exports(env_vars);
+    let startup = startup_command.trim();
+    if !startup.is_empty() {
+        lines.push(startup.to_owned());
+    }
+    lines.join("\n")
+}
+
+fn env_exports(env_vars: &str) -> Vec<String> {
+    env_vars
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            if !is_env_name(key) {
+                return None;
+            }
+            Some(format!("export {}={}", key, shell_quote(value.trim())))
+        })
+        .collect()
+}
+
+fn is_env_name(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{cd_command, shell_quote};
+    use super::{
+        cd_command, env_exports, session_script, shell_quote, update_latency_sample, LatencySample,
+    };
 
     #[test]
     fn cd_commands_preserve_paths_with_spaces_and_quotes() {
@@ -552,5 +662,43 @@ mod tests {
         assert_eq!(cd_command("/tmp/it's"), "cd -- '/tmp/it'\\''s'");
         assert_eq!(cd_command("~"), "cd ~");
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn latency_jitter_is_smoothed_across_samples() {
+        let mut sample = LatencySample {
+            last_ms: 40,
+            jitter_ms: 0,
+        };
+        assert_eq!(update_latency_sample(&mut sample, 40), 0);
+        assert_eq!(update_latency_sample(&mut sample, 80), 10);
+        assert_eq!(update_latency_sample(&mut sample, 40), 17);
+        assert_eq!(sample.last_ms, 40);
+        assert_eq!(sample.jitter_ms, 17);
+    }
+
+    #[test]
+    fn env_exports_quote_values_and_skip_invalid_lines() {
+        let exports = env_exports(
+            "LANG=C.UTF-8\n# comment\n\nBAD-KEY=x\nNO_EQUALS\nGREETING=hi there\nTOKEN=it's",
+        );
+        assert_eq!(
+            exports,
+            vec![
+                "export LANG='C.UTF-8'",
+                "export GREETING='hi there'",
+                "export TOKEN='it'\\''s'",
+            ]
+        );
+    }
+
+    #[test]
+    fn session_script_puts_exports_before_startup_command() {
+        assert_eq!(
+            session_script("A=1", "  cd /srv && tmux attach  "),
+            "export A='1'\ncd /srv && tmux attach"
+        );
+        assert_eq!(session_script("", " echo hi "), "echo hi");
+        assert_eq!(session_script("", "   "), "");
     }
 }

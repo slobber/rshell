@@ -30,6 +30,7 @@ impl ShellCoreApp {
             environment: host.environment,
             note: host.note,
             startup_command: host.startup_command,
+            env_vars: host.env_vars,
             color: host.color,
             keep_alive: host.keep_alive.to_string(),
             quick: false,
@@ -230,6 +231,7 @@ impl ShellCoreApp {
         self.ssh.disconnect_host(host_id);
         self.rdp.disconnect_host(host_id);
         self.connected_hosts.remove(&host_id);
+        self.latency_samples.remove(&host_id);
         take_host(&mut self.hosts, host_id);
         for folder in &mut self.hosts {
             clear_jump_reference(folder, host_id);
@@ -379,6 +381,54 @@ impl ShellCoreApp {
             self.toast(self.t("item_moved"));
         }
     }
+
+    pub fn move_tree_item_order(&mut self, item: crate::app::TreeItem, offset: isize) {
+        let moved = match item {
+            crate::app::TreeItem::Host(host_id) => {
+                let Some(folder_id) = find_host(&self.hosts, host_id).map(|host| host.folder_id)
+                else {
+                    return;
+                };
+                let Some(folder) = find_folder_mut(&mut self.hosts, folder_id) else {
+                    return;
+                };
+                let Some(index) = folder.hosts.iter().position(|host| host.id == host_id) else {
+                    return;
+                };
+                swap_sibling(&mut folder.hosts, index, offset)
+            }
+            crate::app::TreeItem::Folder(folder_id) => {
+                let Some(parent_id) =
+                    find_folder(&self.hosts, folder_id).map(|folder| folder.parent_id)
+                else {
+                    return;
+                };
+                let siblings = match parent_id {
+                    Some(parent_id) => match find_folder_mut(&mut self.hosts, parent_id) {
+                        Some(parent) => &mut parent.children,
+                        None => return,
+                    },
+                    None => &mut self.hosts,
+                };
+                let Some(index) = siblings.iter().position(|folder| folder.id == folder_id) else {
+                    return;
+                };
+                swap_sibling(siblings, index, offset)
+            }
+        };
+        if moved {
+            self.persist_hosts();
+        }
+    }
+}
+
+fn swap_sibling<T>(items: &mut [T], index: usize, offset: isize) -> bool {
+    let target = index as isize + offset;
+    if target < 0 || target as usize >= items.len() {
+        return false;
+    }
+    items.swap(index, target as usize);
+    true
 }
 
 fn host_from_draft(
@@ -455,6 +505,7 @@ fn host_from_draft(
         environment: draft.environment.clone(),
         note: draft.note.trim().to_owned(),
         startup_command: draft.startup_command.trim().to_owned(),
+        env_vars: draft.env_vars.trim().to_owned(),
         color: draft.color,
         keep_alive,
         backend: draft.backend,

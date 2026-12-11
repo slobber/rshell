@@ -213,6 +213,7 @@ pub struct AppSettings {
     pub console_collapsed: bool,
     pub auto_scroll: bool,
     pub session_logging: bool,
+    pub session_log_retention_days: u32,
     pub auto_reconnect: bool,
     pub highlight_rules: Vec<HighlightRule>,
     pub split_ratio: f32,
@@ -220,6 +221,7 @@ pub struct AppSettings {
     pub taskbar_attention: bool,
     pub copy_on_select: bool,
     pub middle_click_paste: bool,
+    pub transfer_conflict: crate::domain::TransferConflict,
     pub shortcuts: ShortcutBindings,
 }
 
@@ -238,6 +240,7 @@ impl Default for AppSettings {
             console_collapsed: false,
             auto_scroll: true,
             session_logging: false,
+            session_log_retention_days: 0,
             auto_reconnect: true,
             highlight_rules: Vec::new(),
             split_ratio: 0.5,
@@ -245,6 +248,7 @@ impl Default for AppSettings {
             taskbar_attention: true,
             copy_on_select: false,
             middle_click_paste: true,
+            transfer_conflict: crate::domain::TransferConflict::Overwrite,
             shortcuts: ShortcutBindings::default(),
         }
     }

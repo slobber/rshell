@@ -89,6 +89,7 @@ impl ShellCoreApp {
             pending_reconnects: Default::default(),
             pending_startup_commands: Default::default(),
             reconnect_attempts: Default::default(),
+            latency_samples: Default::default(),
             manual_disconnects: HashSet::new(),
             workspace: Workspace::new(),
             next_tab_id: 1,
@@ -218,6 +219,7 @@ impl ShellCoreApp {
             app.logs
                 .push(LogEntry::now(LogLevel::Error, warning.clone()));
         }
+        app.apply_session_log_retention();
         if cfg!(debug_assertions) {
             if let Ok(scene) = std::env::var("RSHELL_DEBUG_SCENE") {
                 app.apply_debug_scene(&scene);

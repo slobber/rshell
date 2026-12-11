@@ -484,42 +484,48 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                             .color(palette.text),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(
-                                                if transfer.status == TransferStatus::Done {
-                                                    format!(
-                                                        "DONE · {}",
-                                                        format_bytes(transfer.total_bytes as u64)
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "{:.0}% · {:.1} MB/s · ETA {}",
-                                                        transfer.progress() * 100.0,
-                                                        transfer.speed_bps / (1024.0 * 1024.0),
-                                                        transfer.eta()
-                                                    )
-                                                },
-                                            )
-                                            .size(13.0)
-                                            .monospace()
-                                            .color(
-                                                if transfer.status == TransferStatus::Done {
-                                                    palette.green
-                                                } else {
-                                                    palette.text_soft
-                                                },
+                                        let (status_text, status_color) = match transfer.status {
+                                            TransferStatus::Done => (
+                                                format!(
+                                                    "DONE · {}",
+                                                    format_bytes(transfer.total_bytes as u64)
+                                                ),
+                                                palette.green,
                                             ),
+                                            TransferStatus::Failed => {
+                                                ("FAILED".to_owned(), palette.red)
+                                            }
+                                            TransferStatus::Skipped => {
+                                                ("SKIPPED".to_owned(), palette.amber)
+                                            }
+                                            TransferStatus::Active => (
+                                                format!(
+                                                    "{:.0}% · {:.1} MB/s · ETA {}",
+                                                    transfer.progress() * 100.0,
+                                                    transfer.speed_bps / (1024.0 * 1024.0),
+                                                    transfer.eta()
+                                                ),
+                                                palette.text_soft,
+                                            ),
+                                        };
+                                        ui.label(
+                                            RichText::new(status_text)
+                                                .size(13.0)
+                                                .monospace()
+                                                .color(status_color),
                                         );
+                                        let bar_color = match transfer.status {
+                                            TransferStatus::Done => palette.green,
+                                            TransferStatus::Failed => palette.red,
+                                            TransferStatus::Skipped => palette.amber,
+                                            TransferStatus::Active => palette.cyan,
+                                        };
                                         progress_bar(
                                             ui,
                                             transfer.progress(),
                                             170.0,
                                             5.0,
-                                            if transfer.status == TransferStatus::Done {
-                                                palette.green
-                                            } else {
-                                                palette.cyan
-                                            },
+                                            bar_color,
                                             palette.raised,
                                         );
                                     });

@@ -43,6 +43,33 @@ pub enum TransferStatus {
     Active,
     Done,
     Failed,
+    Skipped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TransferConflict {
+    #[default]
+    Overwrite,
+    Skip,
+    Rename,
+}
+
+impl TransferConflict {
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "skip" => Self::Skip,
+            "rename" => Self::Rename,
+            _ => Self::Overwrite,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Overwrite => "overwrite",
+            Self::Skip => "skip",
+            Self::Rename => "rename",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

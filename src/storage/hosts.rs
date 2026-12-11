@@ -56,7 +56,7 @@ impl Persistence {
                 "SELECT id, folder_id, name, ip, port, auth_type,
                         username_enc, secret_enc, gateway, environment, keep_alive,
                         backend_type, wsl_distro, key_source, key_id, os_kind, rdp_mode,
-                        color, note, startup_command, jump_host_id
+                        color, note, startup_command, jump_host_id, env_vars
                  FROM hosts ORDER BY sort_order, id",
             )
             .map_err(|error| error.to_string())?;
@@ -84,6 +84,7 @@ impl Persistence {
                     row.get::<_, String>(18)?,
                     row.get::<_, String>(19)?,
                     row.get::<_, Option<i64>>(20)?,
+                    row.get::<_, String>(21)?,
                 ))
             })
             .map_err(|error| error.to_string())?;
@@ -110,6 +111,7 @@ impl Persistence {
                 note,
                 startup_command,
                 jump_host_id,
+                env_vars,
             ) = row.map_err(|error| error.to_string())?;
             let auth = AuthKind::parse(&auth_type);
             let key_source = KeySource::parse(&key_source);
@@ -149,6 +151,7 @@ impl Persistence {
                     environment,
                     note,
                     startup_command,
+                    env_vars,
                     color: parse_color(color),
                     keep_alive,
                     backend,
@@ -219,6 +222,7 @@ impl Persistence {
             transaction: &rusqlite::Transaction<'_>,
             folder: &HostFolder,
             parent_id: Option<u64>,
+            sort_order: i64,
             cipher: &DataCipher,
         ) -> Result<(), String> {
             transaction
@@ -232,7 +236,7 @@ impl Persistence {
                         folder.title,
                         folder.subtitle,
                         i64::from(folder.expanded),
-                        folder.sort_order
+                        sort_order
                     ],
                 )
                 .map_err(|error| error.to_string())?;
@@ -254,9 +258,10 @@ impl Persistence {
                              secret_enc, gateway, environment, keep_alive,
                              backend_type, wsl_distro, key_source, key_id,
                              os_kind, rdp_mode, color, note, startup_command,
-                             jump_host_id, sort_order)
+                             jump_host_id, sort_order, env_vars)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                                 ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                                 ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
+                                 ?23)",
                         params![
                             host.id as i64,
                             folder.id as i64,
@@ -279,21 +284,20 @@ impl Persistence {
                             host.note,
                             host.startup_command,
                             host.jump_host_id.map(|id| id as i64),
-                            index as i64
+                            index as i64,
+                            host.env_vars
                         ],
                     )
                     .map_err(|error| error.to_string())?;
             }
-            for child in &folder.children {
-                insert_folder(transaction, child, Some(folder.id), cipher)?;
+            for (index, child) in folder.children.iter().enumerate() {
+                insert_folder(transaction, child, Some(folder.id), index as i64, cipher)?;
             }
             Ok(())
         }
 
         for (index, folder) in folders.iter().enumerate() {
-            let mut root = folder.clone();
-            root.sort_order = index as i64;
-            insert_folder(&transaction, &root, None, cipher)?;
+            insert_folder(&transaction, folder, None, index as i64, cipher)?;
         }
         transaction.commit().map_err(|error| error.to_string())
     }

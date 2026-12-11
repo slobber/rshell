@@ -90,6 +90,15 @@ pub(super) fn host_window(
                 .desired_size([ui.available_width(), 84.0])
                 .hint_text(tr(lang, "startup_command_hint"))
                 .show(ui, palette, lang);
+            ui.label(
+                RichText::new(tr(lang, "env_vars"))
+                    .size(13.0)
+                    .color(palette.muted),
+            );
+            TextInput::multiline(&mut draft.env_vars)
+                .desired_size([ui.available_width(), 60.0])
+                .hint_text(tr(lang, "env_vars_hint"))
+                .show(ui, palette, lang);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -507,6 +516,11 @@ pub(super) fn host_window(
                         );
                     });
                 });
+                ui.label(
+                    RichText::new(tr(lang, "keep_alive_hint"))
+                        .size(11.0)
+                        .color(palette.muted),
+                );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(tr(lang, "jump_host"))

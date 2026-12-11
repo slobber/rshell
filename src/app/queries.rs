@@ -59,6 +59,36 @@ impl ShellCoreApp {
         storage.clear_session_logs()
     }
 
+    pub(crate) fn apply_session_log_retention(&mut self) {
+        let days = self.settings.session_log_retention_days;
+        if days == 0 {
+            return;
+        }
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(i64::from(days));
+        let database_result = self
+            .storage
+            .as_mut()
+            .map(|storage| storage.delete_session_logs_before(cutoff.timestamp()));
+        match database_result {
+            Some(Ok(removed)) if removed > 0 => self.log(
+                LogLevel::Info,
+                format!("Removed {removed} session log entries older than {days} days."),
+            ),
+            Some(Err(error)) => self.log(LogLevel::Error, error),
+            _ => {}
+        }
+        let file_cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(u64::from(days) * 86_400))
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let removed = crate::session_log::prune_files(self.session_log.directory(), file_cutoff);
+        if removed > 0 {
+            self.log(
+                LogLevel::Info,
+                format!("Removed {removed} session log files older than {days} days."),
+            );
+        }
+    }
+
     pub fn connected_ssh_hosts(&self) -> Vec<(u64, String)> {
         fn visit(
             folders: &[HostFolder],

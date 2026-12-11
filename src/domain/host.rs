@@ -267,6 +267,7 @@ pub struct Host {
     pub environment: String,
     pub note: String,
     pub startup_command: String,
+    pub env_vars: String,
     pub color: Option<[u8; 3]>,
     pub keep_alive: u32,
     pub backend: ConnectionBackend,

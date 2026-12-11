@@ -115,6 +115,7 @@ pub struct HostDraft {
     pub environment: String,
     pub note: String,
     pub startup_command: String,
+    pub env_vars: String,
     pub color: Option<[u8; 3]>,
     pub keep_alive: String,
     pub quick: bool,
@@ -143,6 +144,7 @@ impl Default for HostDraft {
             environment: "LOCAL".to_owned(),
             note: String::new(),
             startup_command: String::new(),
+            env_vars: String::new(),
             color: None,
             keep_alive: "30".to_owned(),
             quick: false,
@@ -232,6 +234,12 @@ pub struct TabDrag {
 pub enum TreeItem {
     Host(u64),
     Folder(u64),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LatencySample {
+    pub last_ms: u32,
+    pub jitter_ms: u32,
 }
 
 #[derive(Clone, Debug)]

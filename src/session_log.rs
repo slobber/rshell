@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 
-use crate::storage::{ensure_session_log_schema, SessionLogRecord};
+use crate::storage::{ensure_session_log_schema, SessionLogEntry, SessionLogRecord};
 
 const ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 const FLUSH_BYTES: usize = 64 * 1024;
@@ -440,6 +440,64 @@ impl AnsiStripper {
     }
 }
 
+pub fn export_csv(entries: &[SessionLogEntry], path: &Path) -> Result<(), String> {
+    let mut output = String::from("time,host,ip,user,content\r\n");
+    for entry in entries {
+        let time = entry
+            .created_at
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        for field in [
+            time.as_str(),
+            entry.host_name.as_str(),
+            entry.host_ip.as_str(),
+            entry.username.as_str(),
+            entry.content.as_str(),
+        ] {
+            output.push_str(&csv_field(field));
+            output.push(',');
+        }
+        output.pop();
+        output.push_str("\r\n");
+    }
+    std::fs::write(path, output).map_err(|error| error.to_string())
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
+}
+
+pub fn prune_files(directory: &Path, cutoff: std::time::SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().map_or(true, |ext| ext != "log") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if modified < cutoff && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub fn open_directory(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(target_os = "windows")]
@@ -465,7 +523,8 @@ pub fn open_directory(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AnsiStripper, SessionLogger};
+    use super::{export_csv, prune_files, AnsiStripper, SessionLogger};
+    use crate::storage::SessionLogEntry;
     use std::path::PathBuf;
 
     fn scratch_dir() -> PathBuf {
@@ -494,6 +553,42 @@ mod tests {
         let mut output = Vec::new();
         stripper.push(b"\x1b(Bhello", &mut output);
         assert_eq!(output, b"hello");
+    }
+
+    #[test]
+    fn export_writes_csv_with_escaped_fields() {
+        let directory = scratch_dir();
+        let path = directory.join("out.csv");
+        export_csv(
+            &[SessionLogEntry {
+                id: 1,
+                session_uid: "session-1".to_owned(),
+                host_name: "prod,1".to_owned(),
+                host_ip: "10.0.0.1".to_owned(),
+                username: "root".to_owned(),
+                content: "say \"hi\"\nbye".to_owned(),
+                created_at: chrono::Utc::now(),
+            }],
+            &path,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("time,host,ip,user,content\r\n"));
+        assert!(text.contains("\"prod,1\""));
+        assert!(text.contains("\"say \"\"hi\"\"\nbye\""));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn prune_deletes_only_old_log_files() {
+        let directory = scratch_dir();
+        std::fs::write(directory.join("old.log"), b"old").unwrap();
+        std::fs::write(directory.join("keep.txt"), b"keep").unwrap();
+        let cutoff = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        assert_eq!(prune_files(&directory, cutoff), 1);
+        assert!(!directory.join("old.log").exists());
+        assert!(directory.join("keep.txt").exists());
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

@@ -309,6 +309,11 @@ pub(super) fn properties(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) 
                                     app.t("port"),
                                     &format!("{} (SSH-2)", host.port),
                                 );
+                                let jitter = app
+                                    .latency_samples
+                                    .get(&host.id)
+                                    .map_or(0, |sample| sample.jitter_ms);
+                                property_latency(ui, palette, app, host.latency_ms, jitter);
                                 property_row(
                                     ui,
                                     palette,
@@ -347,7 +352,11 @@ pub(super) fn properties(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) 
                                     ui,
                                     palette,
                                     app.t("keep_alive"),
-                                    &format!("{}s (server)", host.keep_alive),
+                                    &if host.keep_alive == 0 {
+                                        app.t("keep_alive_off").to_owned()
+                                    } else {
+                                        format!("{}s", host.keep_alive)
+                                    },
                                 );
                                 if host.credentials_unavailable {
                                     ui.label(
@@ -381,7 +390,7 @@ pub(super) fn properties_height(app: &ShellCoreApp) -> f32 {
     let mut rows = match host.backend {
         crate::domain::ConnectionBackend::LocalWsl => 4,
         crate::domain::ConnectionBackend::Rdp => 6,
-        crate::domain::ConnectionBackend::Ssh => 6,
+        crate::domain::ConnectionBackend::Ssh => 7,
     };
     if !host.note.trim().is_empty() {
         rows += 1;
@@ -393,6 +402,39 @@ pub(super) fn properties_height(app: &ShellCoreApp) -> f32 {
             0.0
         };
     HEADER_HEIGHT + CONTENT_PADDING + rows as f32 * ROW_HEIGHT + notice
+}
+
+fn property_latency(
+    ui: &mut Ui,
+    palette: Palette,
+    app: &ShellCoreApp,
+    latency_ms: Option<u32>,
+    jitter_ms: u32,
+) {
+    let (text, color) = match latency_ms {
+        Some(ms) => {
+            let text = if jitter_ms > 0 {
+                format!("{ms} ms · ±{jitter_ms} ms")
+            } else {
+                format!("{ms} ms")
+            };
+            let color = if ms > 400 || jitter_ms > 200 {
+                palette.red
+            } else if ms > 150 || jitter_ms > 80 {
+                palette.amber
+            } else {
+                palette.green
+            };
+            (text, color)
+        }
+        None => ("—".to_owned(), palette.muted),
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(app.t("latency")).size(13.0).color(palette.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(text).size(13.0).monospace().color(color));
+        });
+    });
 }
 
 fn property_row(ui: &mut Ui, palette: Palette, key: &str, value: &str) {
