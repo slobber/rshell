@@ -1,6 +1,6 @@
 [package]
 name = "rshell"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "RShell - a cross-platform SSH and SFTP workbench"
 license = "MIT"

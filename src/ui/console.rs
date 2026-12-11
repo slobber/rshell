@@ -13,15 +13,19 @@ use crate::ui::components::{
 
 pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui) {
     let palette = Palette::for_mode(app.settings.theme);
+    let height_id = egui::Id::unique("output_console_height");
+    let height = ui
+        .data(|data| data.get_temp::<f32>(height_id))
+        .unwrap_or(200.0)
+        .clamp(120.0, 700.0);
     let panel = if app.settings.console_collapsed {
         egui::Panel::bottom("output_console_collapsed")
             .exact_size(30.0)
             .resizable(false)
     } else {
         egui::Panel::bottom("output_console")
-            .default_size(200.0)
-            .size_range(120.0..=700.0)
-            .resizable(true)
+            .exact_size(height)
+            .resizable(false)
     };
     panel
         .frame(Frame::new().fill(palette.canvas).inner_margin(Margin::ZERO))
@@ -37,8 +41,31 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui) {
                         ConsoleTab::Transfers => transfers(app, ui, palette),
                     },
                 );
+                console_edge_drag(ui, height_id, height);
             }
         });
+}
+
+fn console_edge_drag(ui: &mut Ui, height_id: egui::Id, height: f32) {
+    let top = ui.max_rect();
+    let rect = egui::Rect::from_min_size(
+        top.min,
+        Vec2::new(top.width(), 6.0),
+    );
+    let rect = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), 8.0));
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with("console_height_drag"),
+        Sense::drag(),
+    );
+    if response.hovered() || response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    let delta = response.drag_delta().y;
+    if response.dragged() && delta != 0.0 {
+        let next = (height - delta).clamp(120.0, 700.0);
+        ui.data_mut(|data| data.insert_temp(height_id, next));
+    }
 }
 
 fn header(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {

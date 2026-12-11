@@ -12,28 +12,15 @@ pub(super) fn empty_pane(app: &mut ShellCoreApp, ui: &mut Ui, pane: &mut Pane, p
         22.0 + recents.len() as f32 * 42.0
     };
     let content_height = if has_hosts {
-        260.0 + recents_height
+        210.0 + recents_height
     } else {
-        308.0
+        240.0
     };
     let top = ((ui.available_height() - content_height) * 0.45).max(16.0);
     let mut open_host = None;
-    let watermark_text = Color32::from_rgba_unmultiplied(
-        palette.muted.r(),
-        palette.muted.g(),
-        palette.muted.b(),
-        62,
-    );
     ui.add_space(top);
     ui.with_layout(Layout::top_down(Align::Center), |ui| {
         crate::icons::app_logo_muted(ui, 192.0);
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new("RShell")
-                .size(44.0)
-                .strong()
-                .color(watermark_text),
-        );
         if !has_hosts {
             ui.add_space(16.0);
             if ui

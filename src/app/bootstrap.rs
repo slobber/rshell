@@ -276,6 +276,10 @@ impl ShellCoreApp {
                     draft.bastion_kind = crate::domain::BastionKind::Sangfor;
                 }
             }
+            "console_transfers" => {
+                self.console_tab = ConsoleTab::Transfers;
+                self.settings.console_collapsed = false;
+            }
             "settings" => self.settings_open = true,
             "keyring" => self.keyring_open = true,
             _ => {}
