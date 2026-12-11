@@ -1,5 +1,7 @@
 use crate::app::{DropTarget, HostDraft, ShellCoreApp, TabDrag};
-use crate::domain::{find_host, Axis, ConnectionBackend, LogLevel, SessionTab, TabKind, Workspace};
+use crate::domain::{
+    find_host, Axis, ConnectionBackend, HostOs, LogLevel, SessionTab, TabKind, Workspace,
+};
 
 impl ShellCoreApp {
     pub fn open_new_session(&mut self) {
@@ -56,6 +58,63 @@ impl ShellCoreApp {
             self.active_host_id = Some(host_id);
             self.new_terminal_tab_for_host(host_id);
         }
+    }
+
+    pub fn duplicate_tab(&mut self, source: &SessionTab) -> Option<SessionTab> {
+        let host = find_host(&self.hosts, source.host_id)?.clone();
+        self.active_host_id = Some(host.id);
+        let id = self.allocate_tab_id();
+        let mut tab = match source.kind {
+            TabKind::Terminal => SessionTab::terminal(id, &host),
+            TabKind::Sftp => SessionTab::sftp(id, &host),
+            TabKind::Rdp => SessionTab::rdp(id, &host),
+        };
+        match source.kind {
+            TabKind::Terminal => {
+                tab.cwd = source.cwd.clone();
+                tab.pending_cd = Some(source.cwd.clone())
+                    .filter(|cwd| !cwd.is_empty() && cwd != "~" && host.os != HostOs::Windows);
+            }
+            TabKind::Sftp => {
+                tab.local_cwd = source.local_cwd.clone();
+                tab.local_path_input = source.local_cwd.clone();
+                tab.remote_cwd = source.remote_cwd.clone();
+                tab.remote_path_input = source.remote_cwd.clone();
+                tab.remote_request_path = source.remote_cwd.clone();
+                tab.remote_loading = true;
+                tab.follow_terminal = false;
+                tab.sync_browse = source.sync_browse;
+                let left_path = source.local_cwd.clone();
+                if let Some(left_host_id) = source.left_host_id {
+                    self.set_sftp_left_source(&mut tab, Some(left_host_id));
+                    if !left_path.is_empty() {
+                        tab.local_cwd = left_path.clone();
+                        tab.local_path_input = left_path.clone();
+                        tab.left_request_path = left_path.clone();
+                        tab.left_loading = true;
+                        let left_session_id = tab.left_session_id;
+                        if let Some(session_id) = left_session_id {
+                            self.ssh.list_remote(session_id, left_path);
+                        }
+                    }
+                } else {
+                    refresh_local_directory(&mut tab);
+                }
+                self.start_session(&tab);
+                if !source.remote_cwd.is_empty() {
+                    self.ssh.list_remote(tab.id, source.remote_cwd.clone());
+                }
+            }
+            TabKind::Rdp => {}
+        }
+        if source.kind != TabKind::Sftp {
+            self.start_session(&tab);
+        }
+        if matches!(tab.kind, TabKind::Terminal | TabKind::Rdp) {
+            self.pending_focus_tab = Some(tab.id);
+        }
+        self.log(LogLevel::Info, format!("Duplicated tab {}.", tab.title));
+        Some(tab)
     }
 
     pub fn new_sftp_tab(&mut self) {

@@ -67,6 +67,7 @@ impl ShellCoreApp {
             return;
         }
         let dialog_open = self.settings_open
+            || self.tunnel_dialog_open
             || self.keyring_open
             || self.snippets_open
             || self.about_open
@@ -105,6 +106,7 @@ impl ShellCoreApp {
                 return;
             }
             self.settings_open = false;
+            self.tunnel_dialog_open = false;
             self.keyring_open = false;
             self.snippets_open = false;
             self.about_open = false;

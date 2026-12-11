@@ -69,7 +69,6 @@ impl SettingsSection {
 pub enum ConsoleTab {
     Logs,
     Transfers,
-    Tunnels,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

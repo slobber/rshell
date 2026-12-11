@@ -41,6 +41,9 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui) {
     workspace.focused_pane = focused_pane;
     workspace.prune_empty_leaves();
     app.workspace = workspace;
+    if let Some(host_id) = app.pending_open_recent.take() {
+        app.open_or_focus_host(host_id);
+    }
 }
 
 fn draw_node(

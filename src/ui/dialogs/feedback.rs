@@ -20,7 +20,7 @@ pub fn drag_ghost(app: &mut ShellCoreApp, ctx: &egui::Context) {
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        crate::icons::image(ui, Icon::Terminal, 14.0, palette.accent);
+                        crate::icons::image(ui, Icon::TerminalWindow, 14.0, palette.accent);
                         ui.label(RichText::new(&drag.title).size(13.0).color(palette.text));
                     });
                 });

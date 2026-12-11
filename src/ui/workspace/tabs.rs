@@ -25,6 +25,8 @@ pub(super) fn tab_strip(
     let mut close_tab = None;
     let mut select_tab = None;
     let mut start_drag = None;
+    let mut duplicate_source = None;
+    let duplicate_hint = app.t("duplicate_tab_hint");
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(tabs_rect)
@@ -47,6 +49,7 @@ pub(super) fn tab_strip(
                                 connected,
                                 host_color,
                                 palette,
+                                duplicate_hint,
                             );
                             if response.drag_started() {
                                 start_drag = Some(TabDrag {
@@ -58,10 +61,20 @@ pub(super) fn tab_strip(
                             if response.clicked() {
                                 select_tab = Some((index, tab.id));
                             }
+                            if response.double_clicked() {
+                                duplicate_source = Some(tab.clone());
+                            }
                             if let Some(close_response) = response.close {
                                 if close_response.clicked() {
                                     close_tab = Some(tab.id);
                                 }
+                            }
+                        }
+                        if let Some(source) = duplicate_source.take() {
+                            if let Some(tab) = app.duplicate_tab(&source) {
+                                pane.add_tab(tab);
+                                *focused_pane = pane.id;
+                                select_tab = None;
                             }
                         }
                         if !pane.tabs.is_empty() {
@@ -69,7 +82,7 @@ pub(super) fn tab_strip(
                             if icon_button(
                                 ui,
                                 palette,
-                                Icon::Plus,
+                                Icon::TerminalWindow,
                                 13.0,
                                 app.t("new_terminal"),
                                 false,
@@ -259,9 +272,11 @@ fn draw_tab(
     connected: bool,
     host_color: Option<[u8; 3]>,
     palette: Palette,
+    hint: &str,
 ) -> TabVisualResponse {
     let width = (tab.title.chars().count() as f32 * 6.6 + 58.0).clamp(120.0, 220.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click_and_drag());
+    let response = response.on_hover_text(hint);
     let fill = if active {
         palette.panel_alt
     } else if response.hovered() {
@@ -310,7 +325,7 @@ fn draw_tab(
         match tab.kind {
             TabKind::Sftp => Icon::SwitchHorizontal,
             TabKind::Rdp => Icon::Desktop,
-            TabKind::Terminal => Icon::Terminal,
+            TabKind::Terminal => Icon::TerminalWindow,
         },
         icon_rect,
         host_color

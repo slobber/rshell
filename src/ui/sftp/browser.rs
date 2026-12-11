@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::domain::{Host, SftpColumnWidths, SftpRename, TransferDirection};
 use crate::ui::components::{
-    context_menu_item, context_menu_separator, host_icon, prepare_context_menu,
+    context_menu_item, context_menu_separator, host_icon, local_platform_icon, prepare_context_menu,
 };
 use crate::ui::text_input::TextInput;
 
@@ -60,7 +60,9 @@ pub(super) fn browser_pane(
     let field_top = header_rect.top() + 5.0;
     let field_height = 29.0;
     let field_center = field_top + field_height / 2.0;
-    let icon = header_host.map(host_icon).unwrap_or(Icon::Desktop);
+    let icon = header_host
+        .map(host_icon)
+        .unwrap_or_else(local_platform_icon);
     let icon_rect = Rect::from_center_size(
         egui::pos2(header_rect.left() + 14.0, field_center),
         Vec2::splat(20.0),

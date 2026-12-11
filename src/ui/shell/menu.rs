@@ -174,8 +174,9 @@ pub fn menus(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                 app.open_session_logs();
             }
             if menu_item(ui, palette, app.t("tunnels"), "") {
-                app.console_tab = ConsoleTab::Tunnels;
-                app.settings.console_collapsed = false;
+                app.sidebar_tab = crate::app::SidebarTab::Tunnels;
+                app.settings.sidebar_collapsed = false;
+                app.persist_settings();
             }
             ui.separator();
             if menu_item(ui, palette, app.t("settings"), "Ctrl+,") {

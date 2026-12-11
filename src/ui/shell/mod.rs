@@ -3,7 +3,7 @@ use eframe::egui::{
     RichText, Sense, Stroke, Ui, Vec2, ViewportCommand,
 };
 
-use crate::app::{AppLock, ConsoleTab, ShellCoreApp};
+use crate::app::{AppLock, ShellCoreApp};
 use crate::domain::{Axis, TransferDirection};
 use crate::icons::Icon;
 use crate::theme::Palette;

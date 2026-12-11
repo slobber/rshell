@@ -1,30 +1,29 @@
 use eframe::egui::{
-    self, Align, ComboBox, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense,
-    Stroke, Ui, Vec2,
+    self, Align, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 
 use crate::app::{ConsoleTab, LogSelection, ShellCoreApp};
-use crate::domain::{format_bytes, LogEntry, LogLevel, TransferStatus, TunnelState};
+use crate::domain::{format_bytes, LogEntry, LogLevel, TransferStatus};
 use crate::icons::Icon;
-use crate::ssh::TunnelMode;
 use crate::theme::Palette;
 use crate::ui::clipboard::copy_text;
 use crate::ui::components::{
-    context_menu_item, context_menu_separator, icon_button, prepare_context_menu, primary_button,
-    progress_bar, secondary_button,
+    context_menu_item, context_menu_separator, icon_button, prepare_context_menu, progress_bar,
 };
-use crate::ui::text_input::singleline_input;
 
 pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui) {
     let palette = Palette::for_mode(app.settings.theme);
-    let height = if app.settings.console_collapsed {
-        30.0
+    let panel = if app.settings.console_collapsed {
+        egui::Panel::bottom("output_console_collapsed")
+            .exact_size(30.0)
+            .resizable(false)
     } else {
-        200.0
+        egui::Panel::bottom("output_console")
+            .default_size(200.0)
+            .size_range(120.0..=700.0)
+            .resizable(true)
     };
-    egui::Panel::bottom("output_console")
-        .exact_size(height)
-        .resizable(false)
+    panel
         .frame(Frame::new().fill(palette.canvas).inner_margin(Margin::ZERO))
         .show(ui, |ui| {
             header(app, ui, palette);
@@ -36,7 +35,6 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui) {
                     |ui| match app.console_tab {
                         ConsoleTab::Logs => logs(app, ui, palette),
                         ConsoleTab::Transfers => transfers(app, ui, palette),
-                        ConsoleTab::Tunnels => tunnels(app, ui, palette),
                     },
                 );
             }
@@ -59,13 +57,7 @@ fn header(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
         .count();
     let log_width = 225.0_f32.min(rect.width() * 0.3);
     let transfer_width = 196.0_f32.min(rect.width() * 0.27);
-    let tunnel_width = 178.0_f32.min(rect.width() * 0.24);
     let mut x = rect.left() + 4.0;
-    let online_tunnels = app
-        .tunnels
-        .iter()
-        .filter(|tunnel| tunnel.state == TunnelState::Online)
-        .count();
     let tabs = [
         (
             ConsoleTab::Logs,
@@ -83,12 +75,6 @@ fn header(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
             ),
             transfer_width,
             Icon::CloudUpload,
-        ),
-        (
-            ConsoleTab::Tunnels,
-            format!("{} ({online_tunnels})", app.t("port_tunnels")),
-            tunnel_width,
-            Icon::Network,
         ),
     ];
     for (index, (tab, label, width, icon)) in tabs.into_iter().enumerate() {
@@ -182,7 +168,6 @@ fn header(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                         app.log_selection = None;
                     }
                     ConsoleTab::Transfers => app.transfers.clear(),
-                    ConsoleTab::Tunnels => app.tunnels.clear(),
                 }
             }
             let mut auto_scroll = app.settings.auto_scroll;
@@ -544,247 +529,6 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                     }
                 });
         });
-}
-
-fn tunnels(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
-    let mut start = false;
-    let mut save_profile = false;
-    let mut stop = None;
-    let mut start_profile = None;
-    let mut delete_profile = None;
-    let mut toggle_auto_start = None;
-    let local_label = app.t("tunnel_mode_local");
-    let remote_label = app.t("tunnel_mode_remote");
-    let dynamic_label = app.t("tunnel_mode_dynamic");
-    Frame::new()
-        .fill(palette.canvas)
-        .inner_margin(Margin::symmetric(7, 5))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ComboBox::from_id_salt("tunnel_mode")
-                    .width(110.0)
-                    .selected_text(match app.tunnel_mode {
-                        TunnelMode::Local => local_label,
-                        TunnelMode::Remote => remote_label,
-                        TunnelMode::Dynamic => dynamic_label,
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut app.tunnel_mode, TunnelMode::Local, local_label);
-                        ui.selectable_value(&mut app.tunnel_mode, TunnelMode::Remote, remote_label);
-                        ui.selectable_value(
-                            &mut app.tunnel_mode,
-                            TunnelMode::Dynamic,
-                            dynamic_label,
-                        );
-                    });
-                singleline_input(
-                    ui,
-                    palette,
-                    app.settings.language,
-                    &mut app.tunnel_bind_address,
-                    96.0,
-                    false,
-                    None,
-                );
-                ui.label(RichText::new(":").size(12.0).color(palette.muted));
-                singleline_input(
-                    ui,
-                    palette,
-                    app.settings.language,
-                    &mut app.tunnel_bind_port,
-                    50.0,
-                    false,
-                    None,
-                );
-                if app.tunnel_mode == TunnelMode::Dynamic {
-                    ui.label(RichText::new("SOCKS5").size(12.0).color(palette.muted));
-                } else {
-                    ui.label(RichText::new("→").size(12.0).color(palette.muted));
-                    singleline_input(
-                        ui,
-                        palette,
-                        app.settings.language,
-                        &mut app.tunnel_target_host,
-                        130.0,
-                        false,
-                        None,
-                    );
-                    ui.label(RichText::new(":").size(12.0).color(palette.muted));
-                    singleline_input(
-                        ui,
-                        palette,
-                        app.settings.language,
-                        &mut app.tunnel_target_port,
-                        50.0,
-                        false,
-                        None,
-                    );
-                }
-                if primary_button(ui, palette, app.t("start_tunnel")).clicked() {
-                    start = true;
-                }
-            });
-            ui.label(
-                RichText::new(match app.tunnel_mode {
-                    TunnelMode::Local => app.t("tunnel_hint_local"),
-                    TunnelMode::Remote => app.t("tunnel_hint_remote"),
-                    TunnelMode::Dynamic => app.t("tunnel_hint_dynamic"),
-                })
-                .size(11.0)
-                .color(palette.muted),
-            );
-            let auto_start_label = app.t("auto_start");
-            ui.horizontal(|ui| {
-                ui.checkbox(
-                    &mut app.tunnel_auto_start,
-                    RichText::new(auto_start_label).size(12.0),
-                );
-                if secondary_button(ui, palette, app.t("save_tunnel_profile")).clicked() {
-                    save_profile = true;
-                }
-                ui.label(
-                    RichText::new(app.t("tunnel_profile_hint"))
-                        .size(11.0)
-                        .color(palette.muted),
-                );
-            });
-            ui.add_space(2.0);
-            ScrollArea::vertical()
-                .id_salt("console_tunnels")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if app.tunnels.is_empty() {
-                        ui.label(
-                            RichText::new(app.t("no_active_tunnels"))
-                                .size(12.0)
-                                .color(palette.muted),
-                        );
-                    } else {
-                        for tunnel in &app.tunnels {
-                            ui.horizontal(|ui| {
-                                let color = match tunnel.state {
-                                    TunnelState::Connecting | TunnelState::Reconnecting => {
-                                        palette.amber
-                                    }
-                                    TunnelState::Online => palette.green,
-                                    TunnelState::Error | TunnelState::Stopped => palette.red,
-                                };
-                                ui.painter().circle_filled(
-                                    egui::pos2(ui.cursor().left() + 4.0, ui.cursor().top() + 9.0),
-                                    3.0,
-                                    color,
-                                );
-                                ui.add_space(12.0);
-                                ui.label(
-                                    RichText::new(&tunnel.name).size(13.0).color(palette.text),
-                                );
-                                ui.label(
-                                    RichText::new(format!("{} → {}", tunnel.local, tunnel.remote))
-                                        .size(13.0)
-                                        .monospace()
-                                        .color(palette.cyan),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if icon_button(ui, palette, Icon::X, 11.0, app.t("stop"), false)
-                                        .clicked()
-                                    {
-                                        stop = Some(tunnel.id);
-                                    }
-                                    ui.label(
-                                        RichText::new(&tunnel.traffic)
-                                            .size(13.0)
-                                            .monospace()
-                                            .color(palette.muted),
-                                    );
-                                });
-                            });
-                        }
-                    }
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.label(
-                        RichText::new(app.t("tunnel_profiles"))
-                            .size(12.0)
-                            .color(palette.muted),
-                    );
-                    if app.tunnel_profiles.is_empty() {
-                        ui.label(
-                            RichText::new(app.t("no_tunnel_profiles"))
-                                .size(12.0)
-                                .color(palette.muted),
-                        );
-                    }
-                    let profiles = app.tunnel_profiles.clone();
-                    for profile in &profiles {
-                        ui.horizontal(|ui| {
-                            let host_name = crate::domain::find_host(&app.hosts, profile.host_id)
-                                .map(|host| host.name.clone())
-                                .unwrap_or_else(|| format!("#{}", profile.host_id));
-                            ui.label(
-                                RichText::new(format!("{host_name} · {}", profile.display_name()))
-                                    .size(13.0)
-                                    .monospace()
-                                    .color(palette.text_soft),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(
-                                    ui,
-                                    palette,
-                                    Icon::Trash,
-                                    11.0,
-                                    app.t("delete"),
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    delete_profile = Some(profile.id);
-                                }
-                                if icon_button(
-                                    ui,
-                                    palette,
-                                    Icon::Bolt,
-                                    11.0,
-                                    app.t("start_tunnel"),
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    start_profile = Some(profile.id);
-                                }
-                                let mut auto_start = profile.auto_start;
-                                if ui
-                                    .checkbox(
-                                        &mut auto_start,
-                                        RichText::new(app.t("auto_start")).size(12.0),
-                                    )
-                                    .on_hover_text(app.t("tunnel_auto_start_hint"))
-                                    .changed()
-                                {
-                                    toggle_auto_start = Some((profile.id, auto_start));
-                                }
-                            });
-                        });
-                    }
-                });
-        });
-    if start {
-        app.start_tunnel();
-    }
-    if save_profile {
-        app.save_tunnel_profile();
-    }
-    if let Some(tunnel_id) = stop {
-        app.stop_tunnel(tunnel_id);
-    }
-    if let Some(profile_id) = start_profile {
-        app.start_tunnel_profile(profile_id);
-    }
-    if let Some(profile_id) = delete_profile {
-        app.delete_tunnel_profile(profile_id);
-    }
-    if let Some((profile_id, enabled)) = toggle_auto_start {
-        app.set_tunnel_profile_auto_start(profile_id, enabled);
-    }
 }
 
 fn empty_console(ui: &mut Ui, palette: Palette, icon: Icon, text: &str) {

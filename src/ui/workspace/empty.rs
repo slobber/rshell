@@ -9,7 +9,7 @@ pub(super) fn empty_pane(app: &mut ShellCoreApp, ui: &mut Ui, pane: &mut Pane, p
     let recents_height = if recents.is_empty() {
         0.0
     } else {
-        22.0 + recents.len() as f32 * 34.0
+        22.0 + recents.len() as f32 * 42.0
     };
     let content_height = if has_hosts {
         260.0 + recents_height
@@ -69,9 +69,9 @@ pub(super) fn empty_pane(app: &mut ShellCoreApp, ui: &mut Ui, pane: &mut Pane, p
             );
             ui.add_space(4.0);
             for host in &recents {
-                let row_width = ui.available_width().clamp(220.0, 360.0);
+                let row_width = ui.available_width().clamp(220.0, 380.0);
                 let (rect, response) =
-                    ui.allocate_exact_size(Vec2::new(row_width, 30.0), Sense::click());
+                    ui.allocate_exact_size(Vec2::new(row_width, 38.0), Sense::click());
                 if response.hovered() {
                     ui.painter()
                         .rect_filled(rect, CornerRadius::same(4), palette.hover);
@@ -88,13 +88,15 @@ pub(super) fn empty_pane(app: &mut ShellCoreApp, ui: &mut Ui, pane: &mut Pane, p
                         .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
                         .unwrap_or(palette.text_soft),
                 );
+                let text_left = rect.left() + 30.0;
+                let text_right = rect.right() - 8.0;
                 ui.painter()
                     .with_clip_rect(Rect::from_min_max(
-                        egui::pos2(rect.left() + 30.0, rect.top()),
-                        egui::pos2(rect.right() - 150.0, rect.bottom()),
+                        egui::pos2(text_left, rect.top() + 2.0),
+                        egui::pos2(text_right, rect.top() + 21.0),
                     ))
                     .text(
-                        egui::pos2(rect.left() + 30.0, rect.center().y),
+                        egui::pos2(text_left, rect.top() + 11.0),
                         egui::Align2::LEFT_CENTER,
                         &host.name,
                         FontId::proportional(13.0),
@@ -102,12 +104,12 @@ pub(super) fn empty_pane(app: &mut ShellCoreApp, ui: &mut Ui, pane: &mut Pane, p
                     );
                 ui.painter()
                     .with_clip_rect(Rect::from_min_max(
-                        egui::pos2(rect.right() - 150.0, rect.top()),
-                        egui::pos2(rect.right() - 8.0, rect.bottom()),
+                        egui::pos2(text_left, rect.top() + 19.0),
+                        egui::pos2(text_right, rect.bottom() - 2.0),
                     ))
                     .text(
-                        egui::pos2(rect.right() - 8.0, rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
+                        egui::pos2(text_left, rect.bottom() - 9.0),
+                        egui::Align2::LEFT_CENTER,
                         host.address(),
                         FontId::monospace(11.0),
                         palette.muted,
@@ -120,7 +122,7 @@ pub(super) fn empty_pane(app: &mut ShellCoreApp, ui: &mut Ui, pane: &mut Pane, p
         pane.active = 0;
     });
     if let Some(host_id) = open_host {
-        app.open_or_focus_host(host_id);
+        app.pending_open_recent = Some(host_id);
     }
 }
 

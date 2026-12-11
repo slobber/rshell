@@ -87,7 +87,7 @@ pub(super) fn command_palette(
             PaletteAction::Transfers,
         ),
         (
-            tr(lang, "port_tunnels"),
+            tr(lang, "tunnels"),
             tr(lang, "cmd_tunnels_desc"),
             PaletteAction::Tunnels,
         ),
@@ -207,8 +207,9 @@ pub(super) fn command_palette(
                 app.settings.console_collapsed = false;
             }
             PaletteAction::Tunnels => {
-                app.console_tab = ConsoleTab::Tunnels;
-                app.settings.console_collapsed = false;
+                app.sidebar_tab = crate::app::SidebarTab::Tunnels;
+                app.settings.sidebar_collapsed = false;
+                app.persist_settings();
             }
             PaletteAction::Lock => app.lock_now(),
             PaletteAction::OpenHost(host_id) => app.open_or_focus_host(host_id),

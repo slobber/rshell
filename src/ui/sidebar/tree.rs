@@ -237,6 +237,13 @@ pub(super) fn draw_host(
             palette.hover,
         );
     }
+    if let Some(rgb) = host.color {
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(2.0, 0.0)),
+            CornerRadius::same(3),
+            egui::Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 28),
+        );
+    }
     let x = rect.left() + 12.0 + depth as f32 * 12.0;
     let dot_color = match host.status {
         HostStatus::Online => palette.green,
@@ -354,7 +361,7 @@ pub(super) fn draw_host(
         if context_menu_item(
             ui,
             palette,
-            Icon::Terminal,
+            Icon::TerminalWindow,
             crate::i18n::tr(language, "open_terminal"),
             "",
             true,
@@ -367,7 +374,7 @@ pub(super) fn draw_host(
             && context_menu_item(
                 ui,
                 palette,
-                Icon::FolderOpen,
+                Icon::SwitchHorizontal,
                 crate::i18n::tr(language, "open_sftp"),
                 "",
                 true,

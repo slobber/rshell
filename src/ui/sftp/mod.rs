@@ -1,5 +1,6 @@
 use eframe::egui::{
-    self, Align, CornerRadius, FontId, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+    self, Align, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense,
+    Stroke, Ui, Vec2,
 };
 
 use crate::app::{SftpFileDialog, SftpFileOperation, ShellCoreApp};
@@ -21,6 +22,44 @@ pub(super) enum SftpPaneSide {
 pub(super) struct SftpDragPayload {
     pub(super) source: SftpPaneSide,
     pub(super) names: Vec<String>,
+}
+
+pub fn drag_ghost(app: &ShellCoreApp, ctx: &egui::Context) {
+    let Some(payload) = egui::DragAndDrop::payload::<SftpDragPayload>(ctx) else {
+        return;
+    };
+    let Some(pointer) = ctx.pointer_hover_pos() else {
+        return;
+    };
+    let Some(first) = payload.names.first() else {
+        return;
+    };
+    let palette = Palette::for_mode(app.settings.theme);
+    egui::Area::new(egui::Id::unique("sftp_drag_ghost"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pointer + Vec2::new(16.0, 12.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(palette.panel_alt)
+                .stroke(Stroke::new(1.0, palette.accent))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        crate::icons::image(ui, Icon::File, 14.0, palette.accent);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(first).size(13.0).color(palette.text));
+                            if payload.names.len() > 1 {
+                                let more = app
+                                    .t("drag_files_total")
+                                    .replace("{count}", &payload.names.len().to_string());
+                                ui.label(RichText::new(more).size(11.0).color(palette.muted));
+                            }
+                        });
+                    });
+                });
+        });
 }
 
 pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: Palette) {

@@ -31,6 +31,16 @@ pub fn host_icon(host: &Host) -> Icon {
     }
 }
 
+pub fn local_platform_icon() -> Icon {
+    if cfg!(target_os = "windows") {
+        Icon::BrandWindows
+    } else if cfg!(target_os = "macos") {
+        Icon::BrandApple
+    } else {
+        Icon::BrandLinux
+    }
+}
+
 pub fn icon_button(
     ui: &mut Ui,
     palette: Palette,

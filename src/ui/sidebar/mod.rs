@@ -101,16 +101,20 @@ fn draw_expanded(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
     let mut tree_action = HostTreeAction::default();
 
     egui::Panel::left("session_sidebar_v2")
-        .exact_size(240.0)
-        .resizable(false)
+        .default_size(240.0)
+        .size_range(200.0..=520.0)
+        .resizable(true)
         .frame(
             Frame::new()
                 .fill(palette.panel_alt)
                 .inner_margin(Margin::ZERO),
         )
         .show(ui, |ui| {
+            let spacing_y = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
             toolbar(app, ui, palette, &mut add_host, &mut add_folder);
             sidebar_tabs(app, ui, palette);
+            ui.spacing_mut().item_spacing.y = spacing_y;
 
             let properties_height = if app.sidebar_tab == SidebarTab::Hosts {
                 panels::properties_height(app)
@@ -230,7 +234,8 @@ fn toolbar(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let icon_width = 26.0;
-                let width = (content_width - icon_width * 3.0 - 14.0).max(80.0);
+                let spacing = ui.spacing().item_spacing.x;
+                let width = (content_width - icon_width * 3.0 - spacing * 3.0).max(80.0);
                 let icon = egui::Image::new(Icon::Plus.source())
                     .fit_to_exact_size(Vec2::splat(14.0))
                     .tint(palette.text);

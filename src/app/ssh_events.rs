@@ -83,9 +83,20 @@ impl ShellCoreApp {
                         host.status = HostStatus::Online;
                         host.latency_ms = Some(latency_ms);
                     }
-                    let startup_command = find_host(&self.hosts, host_id)
+                    let mut startup_command = find_host(&self.hosts, host_id)
                         .map(|host| host.startup_command.clone())
                         .unwrap_or_default();
+                    let pending_cd = self
+                        .workspace
+                        .find_tab_mut(tab_id)
+                        .filter(|tab| tab.kind == TabKind::Terminal)
+                        .and_then(|tab| tab.pending_cd.take());
+                    if let Some(cwd) = pending_cd {
+                        if !startup_command.trim().is_empty() {
+                            startup_command.push('\n');
+                        }
+                        startup_command.push_str(&cd_command(&cwd));
+                    }
                     if !startup_command.trim().is_empty()
                         && self
                             .workspace
@@ -514,4 +525,32 @@ fn flatten_visible_hosts(folder: &crate::domain::HostFolder) -> Vec<&crate::doma
 
 fn requests_cursor_position(data: &[u8]) -> bool {
     data.windows(4).any(|window| window == b"\x1b[6n")
+}
+
+fn cd_command(cwd: &str) -> String {
+    if cwd == "~" {
+        return "cd ~".to_owned();
+    }
+    match cwd.strip_prefix("~/") {
+        Some(rest) => format!("cd -- ~/{}", shell_quote(rest)),
+        None => format!("cd -- {}", shell_quote(cwd)),
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cd_command, shell_quote};
+
+    #[test]
+    fn cd_commands_preserve_paths_with_spaces_and_quotes() {
+        assert_eq!(cd_command("/srv/app"), "cd -- '/srv/app'");
+        assert_eq!(cd_command("~/my dir"), "cd -- ~/'my dir'");
+        assert_eq!(cd_command("/tmp/it's"), "cd -- '/tmp/it'\\''s'");
+        assert_eq!(cd_command("~"), "cd ~");
+        assert_eq!(shell_quote(""), "''");
+    }
 }

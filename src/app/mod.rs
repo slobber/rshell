@@ -74,6 +74,7 @@ pub struct ShellCoreApp {
     pub next_tunnel_id: u64,
     pub tunnel_profiles: Vec<TunnelProfile>,
     pub next_tunnel_profile_id: u64,
+    pub tunnel_profile_host_id: Option<u64>,
     pub tunnel_auto_start: bool,
     pub tunnel_bind_address: String,
     pub tunnel_bind_port: String,
@@ -91,6 +92,7 @@ pub struct ShellCoreApp {
     pub drag: Option<TabDrag>,
     pub drop_target: Option<DropTarget>,
     pub pending_split: Option<Axis>,
+    pub pending_open_recent: Option<u64>,
     pub pending_focus_tab: Option<u64>,
     pub rdp_fullscreen_tab: Option<u64>,
     pub maximized_pane: Option<u64>,
@@ -102,6 +104,7 @@ pub struct ShellCoreApp {
     pub pending_command_history: Vec<(u64, String)>,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
+    pub tunnel_dialog_open: bool,
     pub shortcut_capture: Option<crate::domain::ShortcutAction>,
     pub keyring_open: bool,
     pub snippets_open: bool,
@@ -205,6 +208,7 @@ impl eframe::App for ShellCoreApp {
         ui::dialogs::draw_modals(self, &ctx);
         ui::shell::resize_handles(self, &ctx);
         ui::dialogs::drag_ghost(self, &ctx);
+        ui::sftp::drag_ghost(self, &ctx);
         ui::dialogs::toast(self, &ctx);
 
         if ctx.input(|input| input.pointer.any_released()) {

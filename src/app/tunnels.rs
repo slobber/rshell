@@ -1,5 +1,5 @@
 use crate::domain::{
-    ConnectionBackend, LogLevel, TabKind, Tunnel, TunnelKind, TunnelProfile, TunnelState,
+    find_host, ConnectionBackend, LogLevel, TabKind, Tunnel, TunnelKind, TunnelProfile, TunnelState,
 };
 use crate::ssh::TunnelMode;
 
@@ -14,15 +14,44 @@ struct TunnelSpec {
 }
 
 impl ShellCoreApp {
+    pub fn tunnel_target_host(&self) -> Option<crate::domain::Host> {
+        self.active_host_clone()
+            .filter(|host| {
+                host.backend == ConnectionBackend::Ssh && self.connected_hosts.contains(&host.id)
+            })
+            .or_else(|| {
+                self.connected_hosts.iter().find_map(|host_id| {
+                    find_host(&self.hosts, *host_id)
+                        .filter(|host| host.backend == ConnectionBackend::Ssh)
+                        .cloned()
+                })
+            })
+    }
+
+    pub fn any_ssh_host(&self) -> Option<crate::domain::Host> {
+        let mut hosts = Vec::new();
+        crate::domain::flatten_hosts(&self.hosts, "", &mut hosts);
+        hosts.into_iter().find_map(|(id, _)| {
+            find_host(&self.hosts, id)
+                .filter(|host| host.backend == ConnectionBackend::Ssh)
+                .cloned()
+        })
+    }
+
     pub fn start_tunnel(&mut self) {
-        let Some(host) = self.active_host_clone() else {
+        let host = match self.tunnel_profile_host_id {
+            Some(host_id) => find_host(&self.hosts, host_id)
+                .filter(|host| {
+                    host.backend == ConnectionBackend::Ssh
+                        && self.connected_hosts.contains(&host.id)
+                })
+                .cloned(),
+            None => self.tunnel_target_host(),
+        };
+        let Some(host) = host else {
             self.toast(self.t("tunnel_no_session"));
             return;
         };
-        if host.backend != ConnectionBackend::Ssh || !self.connected_hosts.contains(&host.id) {
-            self.toast(self.t("tunnel_no_session"));
-            return;
-        }
         let Some(spec) = self.tunnel_form_spec() else {
             self.toast(self.t("tunnel_invalid"));
             return;
@@ -31,14 +60,20 @@ impl ShellCoreApp {
     }
 
     pub fn save_tunnel_profile(&mut self) {
-        let Some(host) = self.active_host_clone() else {
-            self.toast(self.t("tunnel_no_session"));
+        let host = self
+            .tunnel_profile_host_id
+            .and_then(|host_id| find_host(&self.hosts, host_id))
+            .filter(|host| host.backend == ConnectionBackend::Ssh)
+            .cloned()
+            .or_else(|| {
+                self.active_host_clone()
+                    .filter(|host| host.backend == ConnectionBackend::Ssh)
+            })
+            .or_else(|| self.any_ssh_host());
+        let Some(host) = host else {
+            self.toast(self.t("tunnel_no_host"));
             return;
         };
-        if host.backend != ConnectionBackend::Ssh {
-            self.toast(self.t("tunnel_no_session"));
-            return;
-        }
         let Some(spec) = self.tunnel_form_spec() else {
             self.toast(self.t("tunnel_invalid"));
             return;
@@ -236,12 +271,6 @@ impl ShellCoreApp {
         spec: &TunnelSpec,
         profile_id: Option<u64>,
     ) -> bool {
-        let Some(tab_id) = self.tunnel_session_for_host(host_id) else {
-            self.toast(self.t("tunnel_no_session"));
-            return false;
-        };
-        let id = self.next_tunnel_id;
-        self.next_tunnel_id += 1;
         let local = format!("{}:{}", spec.bind_address, spec.bind_port);
         let remote = if spec.mode == TunnelMode::Dynamic {
             "SOCKS5".to_owned()
@@ -253,6 +282,40 @@ impl ShellCoreApp {
             TunnelMode::Remote => "R",
             TunnelMode::Dynamic => "D",
         };
+        let already_running = self.tunnels.iter().any(|tunnel| {
+            tunnel.host_id == host_id
+                && tunnel.kind == kind
+                && tunnel.local == local
+                && tunnel.remote == remote
+                && !matches!(tunnel.state, TunnelState::Error | TunnelState::Stopped)
+                && self.ssh.has_session(tunnel.tab_id)
+        });
+        if already_running {
+            self.toast(self.t("tunnel_already_running"));
+            return false;
+        }
+        let stale = self
+            .tunnels
+            .iter()
+            .filter(|tunnel| {
+                tunnel.host_id == host_id
+                    && tunnel.kind == kind
+                    && tunnel.local == local
+                    && tunnel.remote == remote
+            })
+            .filter(|tunnel| {
+                matches!(tunnel.state, TunnelState::Error | TunnelState::Stopped)
+                    || !self.ssh.has_session(tunnel.tab_id)
+            })
+            .map(|tunnel| tunnel.id)
+            .collect::<Vec<_>>();
+        self.tunnels.retain(|tunnel| !stale.contains(&tunnel.id));
+        let Some(tab_id) = self.tunnel_session_for_host(host_id) else {
+            self.toast(self.t("tunnel_no_session"));
+            return false;
+        };
+        let id = self.next_tunnel_id;
+        self.next_tunnel_id += 1;
         self.tunnels.push(Tunnel {
             id,
             tab_id,

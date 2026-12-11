@@ -265,18 +265,20 @@ fn appearance_settings(
             ui.spacing_mut().slider_width =
                 (ui.available_width() - value_width - ui.spacing().item_spacing.x).max(100.0);
             let mut font_size = app.settings.ui_font_size;
-            if ui
-                .add(
-                    egui::Slider::new(
-                        &mut font_size,
-                        crate::theme::UI_FONT_SIZE_MIN..=crate::theme::UI_FONT_SIZE_MAX,
-                    )
-                    .step_by(0.5)
-                    .fixed_decimals(1)
-                    .show_value(false),
+            let response = ui.add(
+                egui::Slider::new(
+                    &mut font_size,
+                    crate::theme::UI_FONT_SIZE_MIN..=crate::theme::UI_FONT_SIZE_MAX,
                 )
-                .changed()
-            {
+                .step_by(0.5)
+                .fixed_decimals(1)
+                .show_value(false),
+            );
+            if response.changed() {
+                app.settings.ui_font_size = font_size;
+            }
+            let committed = response.drag_stopped() || (response.changed() && !response.dragged());
+            if committed {
                 app.settings.ui_font_size = font_size;
                 changes.ui_font_size_changed = true;
             }

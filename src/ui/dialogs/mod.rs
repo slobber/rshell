@@ -8,6 +8,7 @@ mod security;
 mod session_logs;
 mod settings;
 mod tools;
+mod tunnel;
 
 use eframe::egui::{
     self, Align, Align2, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame, Layout,
@@ -36,6 +37,9 @@ pub fn draw_modals(app: &mut ShellCoreApp, ctx: &egui::Context) {
 
     if app.settings_open {
         settings::settings_window(app, ctx, palette, lang);
+    }
+    if app.tunnel_dialog_open {
+        tunnel::tunnel_window(app, ctx, palette, lang);
     }
     if app.about_open {
         tools::about_window(app, ctx, palette, lang);
