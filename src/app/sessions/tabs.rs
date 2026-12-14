@@ -1,16 +1,26 @@
-use crate::app::{DropTarget, HostDraft, ShellCoreApp, TabDrag};
+use crate::app::{DropTarget, HostDraft, ShellCoreApp, TabDrag, TreeItem};
 use crate::domain::{
     find_host, Axis, ConnectionBackend, HostOs, LogLevel, SessionTab, TabKind, Workspace,
 };
 
 impl ShellCoreApp {
     pub fn open_new_session(&mut self) {
+        let folder_id = self.hosts.first().map(|folder| folder.id);
+        self.open_new_session_in_folder(folder_id);
+    }
+
+    pub fn open_new_session_in_folder(&mut self, folder_id: Option<u64>) {
+        let folder_id = folder_id
+            .filter(|id| crate::domain::find_folder(&self.hosts, *id).is_some());
         let draft = HostDraft {
-            folder_id: self.hosts.first().map(|folder| folder.id),
+            folder_id,
             key_id: self.saved_keys.first().map(|key| key.id),
             title: self.t("new_session_title").to_owned(),
             ..Default::default()
         };
+        if let Some(folder_id) = folder_id {
+            self.active_tree_item = Some(TreeItem::Folder(folder_id));
+        }
         self.host_dialog = Some(draft);
     }
 

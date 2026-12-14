@@ -27,6 +27,7 @@ struct HostTreeAction {
     move_item: Option<(TreeItem, u64)>,
     move_up: Option<TreeItem>,
     move_down: Option<TreeItem>,
+    new_host_in_folder: Option<u64>,
     changed: bool,
 }
 
@@ -213,6 +214,9 @@ fn draw_expanded(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
     }
     if let Some((item, target_folder)) = tree_action.move_item {
         app.move_tree_item(item, target_folder);
+    }
+    if let Some(folder_id) = tree_action.new_host_in_folder {
+        app.open_new_session_in_folder(Some(folder_id));
     }
     if let Some(item) = tree_action.move_up {
         app.move_tree_item_order(item, -1);

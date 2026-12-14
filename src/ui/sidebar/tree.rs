@@ -140,6 +140,19 @@ pub(super) fn draw_folder(
         if context_menu_item(
             ui,
             palette,
+            Icon::Server2,
+            crate::i18n::tr(language, "new_host"),
+            "",
+            true,
+            false,
+        ) {
+            action.action.new_host_in_folder = Some(folder.id);
+            ui.close();
+        }
+        context_menu_separator(ui, palette);
+        if context_menu_item(
+            ui,
+            palette,
             Icon::Pencil,
             crate::i18n::tr(language, "rename"),
             "",
@@ -484,6 +497,7 @@ pub(super) fn merge_action(target: &mut HostTreeAction, source: HostTreeAction) 
     target.move_item = source.move_item.or(target.move_item);
     target.move_up = source.move_up.or(target.move_up);
     target.move_down = source.move_down.or(target.move_down);
+    target.new_host_in_folder = source.new_host_in_folder.or(target.new_host_in_folder);
     target.changed |= source.changed;
 }
 
