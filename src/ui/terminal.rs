@@ -958,6 +958,10 @@ fn collect_terminal_input(
                     continue;
                 }
                 if modifiers.ctrl && !modifiers.command {
+                    if let Some(sequence) = ctrl_key_sequence(*key) {
+                        input.bytes.extend_from_slice(sequence);
+                        continue;
+                    }
                     if let Some(byte) = ctrl_key_byte(*key) {
                         input.bytes.push(byte);
                         continue;
@@ -1179,6 +1183,14 @@ fn ctrl_key_byte(key: egui::Key) -> Option<u8> {
     Some(letter - b'a' + 1)
 }
 
+fn ctrl_key_sequence(key: egui::Key) -> Option<&'static [u8]> {
+    match key {
+        egui::Key::ArrowLeft => Some(b"\x1b[1;5D"),
+        egui::Key::ArrowRight => Some(b"\x1b[1;5C"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1243,6 +1255,35 @@ mod tests {
 
         assert!(input.paste_from_clipboard);
         assert!(input.bytes.is_empty());
+    }
+
+    #[test]
+    fn ctrl_arrow_keys_move_by_word() {
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let input = collect_terminal_input(
+            &[
+                key_event(egui::Key::ArrowLeft, modifiers),
+                key_event(egui::Key::ArrowRight, modifiers),
+            ],
+            false,
+            true,
+        );
+
+        assert_eq!(input.bytes, b"\x1b[1;5D\x1b[1;5C");
+
+        let input = collect_terminal_input(
+            &[
+                key_event(egui::Key::ArrowLeft, egui::Modifiers::default()),
+                key_event(egui::Key::ArrowRight, egui::Modifiers::default()),
+            ],
+            false,
+            false,
+        );
+
+        assert_eq!(input.bytes, b"\x1b[D\x1b[C");
     }
 
     #[test]
