@@ -33,6 +33,48 @@ impl Default for SftpColumnWidths {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SftpSortColumn {
+    Name,
+    Size,
+    Modified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SftpSortDirection {
+    Ascending,
+    Descending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SftpSort {
+    pub column: SftpSortColumn,
+    pub direction: SftpSortDirection,
+}
+
+impl Default for SftpSort {
+    fn default() -> Self {
+        Self {
+            column: SftpSortColumn::Name,
+            direction: SftpSortDirection::Ascending,
+        }
+    }
+}
+
+impl SftpSort {
+    pub fn toggle(&mut self, column: SftpSortColumn) {
+        if self.column == column {
+            self.direction = match self.direction {
+                SftpSortDirection::Ascending => SftpSortDirection::Descending,
+                SftpSortDirection::Descending => SftpSortDirection::Ascending,
+            };
+        } else {
+            self.column = column;
+            self.direction = SftpSortDirection::Ascending;
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionTab {
     pub id: u64,
@@ -64,6 +106,8 @@ pub struct SessionTab {
     pub remote_anchor: Option<usize>,
     pub local_columns: SftpColumnWidths,
     pub remote_columns: SftpColumnWidths,
+    pub local_sort: SftpSort,
+    pub remote_sort: SftpSort,
     pub sync_browse: bool,
     pub follow_terminal: bool,
     pub followed_cwd: String,
@@ -111,6 +155,8 @@ impl SessionTab {
             remote_anchor: None,
             local_columns: SftpColumnWidths::default(),
             remote_columns: SftpColumnWidths::default(),
+            local_sort: SftpSort::default(),
+            remote_sort: SftpSort::default(),
             sync_browse: false,
             follow_terminal: false,
             followed_cwd: String::new(),
@@ -158,6 +204,8 @@ impl SessionTab {
             remote_anchor: None,
             local_columns: SftpColumnWidths::default(),
             remote_columns: SftpColumnWidths::default(),
+            local_sort: SftpSort::default(),
+            remote_sort: SftpSort::default(),
             sync_browse: false,
             follow_terminal: true,
             followed_cwd: String::new(),

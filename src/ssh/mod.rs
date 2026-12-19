@@ -222,6 +222,7 @@ enum SshCommand {
         remote_path: String,
         total_bytes: u64,
         conflict: TransferConflict,
+        resume: bool,
         control: Arc<TransferControl>,
     },
     Download {
@@ -230,6 +231,7 @@ enum SshCommand {
         local_path: String,
         total_bytes: u64,
         conflict: TransferConflict,
+        resume: bool,
         control: Arc<TransferControl>,
     },
     SetPermissions {
@@ -539,6 +541,7 @@ impl SshManager {
         remote_path: String,
         total_bytes: u64,
         conflict: TransferConflict,
+        resume: bool,
     ) -> bool {
         let control = self.register_transfer_control(transfer_id);
         let accepted = self.send(
@@ -549,6 +552,7 @@ impl SshManager {
                 remote_path,
                 total_bytes,
                 conflict,
+                resume,
                 control,
             },
         );
@@ -567,6 +571,7 @@ impl SshManager {
         local_path: String,
         total_bytes: u64,
         conflict: TransferConflict,
+        resume: bool,
     ) -> bool {
         let control = self.register_transfer_control(transfer_id);
         let accepted = self.send(
@@ -577,6 +582,7 @@ impl SshManager {
                 local_path,
                 total_bytes,
                 conflict,
+                resume,
                 control,
             },
         );
@@ -596,6 +602,7 @@ impl SshManager {
         destination_path: String,
         total_bytes: u64,
         conflict: TransferConflict,
+        resume: bool,
     ) -> bool {
         let (source, destination) = {
             let Ok(sessions) = self.sftp_sessions.lock() else {
@@ -640,6 +647,7 @@ impl SshManager {
                         destination_path,
                         total_bytes,
                         conflict,
+                        resume,
                         events.clone(),
                         &control,
                     )
@@ -1508,6 +1516,7 @@ async fn run_worker(request: WorkerRequest) {
                 remote_path,
                 total_bytes,
                 conflict,
+                resume,
                 control,
             } => {
                 if let Some(sftp) = worker.sftp.clone() {
@@ -1520,6 +1529,7 @@ async fn run_worker(request: WorkerRequest) {
                             remote_path,
                             total_bytes,
                             conflict,
+                            resume,
                             events.clone(),
                             &control,
                         )
@@ -1548,6 +1558,7 @@ async fn run_worker(request: WorkerRequest) {
                 local_path,
                 total_bytes,
                 conflict,
+                resume,
                 control,
             } => {
                 if let Some(sftp) = worker.sftp.clone() {
@@ -1560,6 +1571,7 @@ async fn run_worker(request: WorkerRequest) {
                             local_path,
                             total_bytes,
                             conflict,
+                            resume,
                             events.clone(),
                             &control,
                         )
@@ -2490,6 +2502,10 @@ where
 
 const TRANSFER_ATTEMPTS: u32 = 3;
 
+fn resume_offset(existing_bytes: u64, source_bytes: u64, total_bytes: u64) -> u64 {
+    existing_bytes.min(source_bytes).min(total_bytes)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_file(
     sftp: Arc<SftpSession>,
@@ -2498,11 +2514,19 @@ async fn upload_file(
     remote_path: String,
     total_bytes: u64,
     conflict: TransferConflict,
+    resume_requested: bool,
     events: Sender<SshEvent>,
     control: &Arc<TransferControl>,
 ) -> Result<(), String> {
-    let Some(remote_path) =
-        resolve_remote_conflict(&sftp, &remote_path, conflict, transfer_id, &events).await
+    let Some(remote_path) = resolve_remote_conflict(
+        &sftp,
+        &remote_path,
+        conflict,
+        resume_requested,
+        transfer_id,
+        &events,
+    )
+    .await
     else {
         return Ok(());
     };
@@ -2519,7 +2543,7 @@ async fn upload_file(
             &remote_path,
             transfer_id,
             total_bytes,
-            attempt > 0,
+            resume_requested || attempt > 0,
             &events,
             control,
         )
@@ -2561,11 +2585,7 @@ async fn upload_attempt(
     let mut offset = 0_u64;
     if resume {
         if let Ok(metadata) = sftp.metadata(remote_path).await {
-            offset = metadata
-                .size
-                .unwrap_or(0)
-                .min(local_size)
-                .min(total_bytes);
+            offset = resume_offset(metadata.size.unwrap_or(0), local_size, total_bytes);
         }
     }
     let mut remote = if offset > 0 {
@@ -2612,6 +2632,7 @@ async fn download_file(
     local_path: String,
     total_bytes: u64,
     conflict: TransferConflict,
+    resume_requested: bool,
     events: Sender<SshEvent>,
     control: &Arc<TransferControl>,
 ) -> Result<(), String> {
@@ -2621,8 +2642,14 @@ async fn download_file(
             .await
             .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
-    let Some(destination) =
-        resolve_local_conflict(&resolved, conflict, transfer_id, &events).await
+    let Some(destination) = resolve_local_conflict(
+        &resolved,
+        conflict,
+        resume_requested,
+        transfer_id,
+        &events,
+    )
+    .await
     else {
         return Ok(());
     };
@@ -2638,7 +2665,7 @@ async fn download_file(
             &destination,
             transfer_id,
             total_bytes,
-            attempt > 0,
+            resume_requested || attempt > 0,
             &events,
             control,
         )
@@ -2685,7 +2712,7 @@ async fn download_attempt(
             .ok()
             .and_then(|metadata| metadata.size)
             .unwrap_or(0);
-        offset = local_size.min(remote_size).min(total_bytes);
+        offset = resume_offset(local_size, remote_size, total_bytes);
     }
     let mut local = tokio::fs::OpenOptions::new()
         .create(true)
@@ -2728,10 +2755,14 @@ async fn resolve_remote_conflict(
     sftp: &SftpSession,
     path: &str,
     conflict: TransferConflict,
+    resume: bool,
     transfer_id: u64,
     events: &Sender<SshEvent>,
 ) -> Option<String> {
     if sftp.metadata(path).await.is_err() {
+        return Some(path.to_owned());
+    }
+    if resume {
         return Some(path.to_owned());
     }
     match conflict {
@@ -2766,10 +2797,14 @@ async fn resolve_remote_conflict(
 async fn resolve_local_conflict(
     path: &std::path::Path,
     conflict: TransferConflict,
+    resume: bool,
     transfer_id: u64,
     events: &Sender<SshEvent>,
 ) -> Option<std::path::PathBuf> {
     if tokio::fs::metadata(path).await.is_err() {
+        return Some(path.to_path_buf());
+    }
+    if resume {
         return Some(path.to_path_buf());
     }
     match conflict {
@@ -2834,12 +2869,19 @@ async fn copy_between_remote(
     destination_path: String,
     total_bytes: u64,
     conflict: TransferConflict,
+    resume_requested: bool,
     events: Sender<SshEvent>,
     control: &Arc<TransferControl>,
 ) -> Result<(), String> {
-    let Some(destination_path) =
-        resolve_remote_conflict(&destination, &destination_path, conflict, transfer_id, &events)
-            .await
+    let Some(destination_path) = resolve_remote_conflict(
+        &destination,
+        &destination_path,
+        conflict,
+        resume_requested,
+        transfer_id,
+        &events,
+    )
+    .await
     else {
         return Ok(());
     };
@@ -2856,7 +2898,7 @@ async fn copy_between_remote(
             &destination_path,
             transfer_id,
             total_bytes,
-            attempt > 0,
+            resume_requested || attempt > 0,
             &events,
             control,
         )
@@ -2902,7 +2944,7 @@ async fn copy_remote_attempt(
                 .ok()
                 .and_then(|metadata| metadata.size)
                 .unwrap_or(0);
-            offset = destination_size.min(source_size).min(total_bytes);
+            offset = resume_offset(destination_size, source_size, total_bytes);
         }
     }
     let mut destination_file = if offset > 0 {
@@ -3313,6 +3355,13 @@ mod tests {
             renamed_local_path(std::path::Path::new("/tmp/report.pdf"), 3),
             std::path::PathBuf::from("/tmp/report (3).pdf")
         );
+    }
+
+    #[test]
+    fn resume_offset_never_exceeds_the_source_or_expected_size() {
+        assert_eq!(resume_offset(512, 1024, 1024), 512);
+        assert_eq!(resume_offset(2048, 1024, 1024), 1024);
+        assert_eq!(resume_offset(900, 1200, 1000), 900);
     }
 
     #[derive(Clone, Default)]

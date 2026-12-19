@@ -520,6 +520,7 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
             }
             let pause = app.t("pause").to_owned();
             let resume = app.t("resume").to_owned();
+            let resume_transfer = app.t("resume_transfer").to_owned();
             let promote = app.t("promote_priority").to_owned();
             let remove = app.t("remove_from_queue").to_owned();
             let mut actions = Vec::new();
@@ -575,7 +576,13 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                         }
                                         if group_tasks
                                             .iter()
-                                            .any(|task| task.status == TransferStatus::Paused)
+                                            .any(|task| {
+                                                matches!(
+                                                    task.status,
+                                                    TransferStatus::Paused
+                                                        | TransferStatus::Failed
+                                                )
+                                            })
                                             && icon_button(
                                                 ui,
                                                 palette,
@@ -687,8 +694,11 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                                             .iter()
                                                             .filter(in_folder)
                                                             .any(|task| {
-                                                                task.status
-                                                                    == TransferStatus::Paused
+                                                                matches!(
+                                                                    task.status,
+                                                                    TransferStatus::Paused
+                                                                        | TransferStatus::Failed
+                                                                )
                                                             })
                                                             && icon_button(
                                                                 ui,
@@ -809,6 +819,22 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                                                     Icon::Play,
                                                                     11.0,
                                                                     &resume,
+                                                                    false,
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    actions.push(Action::Resume(
+                                                                        transfer.id,
+                                                                    ));
+                                                                }
+                                                            }
+                                                            TransferStatus::Failed => {
+                                                                if icon_button(
+                                                                    ui,
+                                                                    palette,
+                                                                    Icon::Play,
+                                                                    11.0,
+                                                                    &resume_transfer,
                                                                     false,
                                                                 )
                                                                 .clicked()

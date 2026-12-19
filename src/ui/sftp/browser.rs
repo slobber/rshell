@@ -1,7 +1,10 @@
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::domain::{Host, SftpColumnWidths, SftpRename, TransferDirection};
+use crate::domain::{
+    Host, SftpColumnWidths, SftpRename, SftpSort, SftpSortColumn, SftpSortDirection,
+    TransferDirection,
+};
 use crate::ui::components::{
     context_menu_item, context_menu_separator, host_icon, local_platform_icon, prepare_context_menu,
 };
@@ -40,6 +43,7 @@ pub(super) fn browser_pane(
     selected: &mut Vec<String>,
     selection_anchor: &mut Option<usize>,
     columns_state: &mut SftpColumnWidths,
+    sort_state: &mut SftpSort,
     remote: bool,
     header_host: Option<&Host>,
     source_choices: Option<&[(u64, String)]>,
@@ -291,7 +295,7 @@ pub(super) fn browser_pane(
         },
     );
 
-    let table_header_response = table_header(
+    let (table_header_response, sort_changed) = table_header(
         ui,
         width,
         side,
@@ -299,7 +303,16 @@ pub(super) fn browser_pane(
         palette,
         app.settings.language,
         columns_state,
+        sort_state,
     );
+    if sort_changed {
+        *selection_anchor = None;
+        *inline_rename = None;
+        *rename_pending = None;
+    }
+    let mut sorted_entries = entries.to_vec();
+    sort_entries(&mut sorted_entries, *sort_state);
+    let entries = sorted_entries.as_slice();
     let table_columns = columns(width, remote, *columns_state);
     if let Some((name, at)) = rename_pending.clone() {
         let now = Instant::now();
@@ -581,8 +594,10 @@ fn table_header(
     palette: Palette,
     language: crate::i18n::Language,
     columns_state: &mut SftpColumnWidths,
-) -> egui::Response {
+    sort_state: &mut SftpSort,
+) -> (egui::Response, bool) {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let mut sort_changed = false;
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, palette.canvas);
     ui.painter().hline(
@@ -593,17 +608,23 @@ fn table_header(
     let columns = columns(width, remote, *columns_state);
     let header_font = FontId::monospace(13.0);
     let mut x = rect.left() + 7.0;
-    paint_ellipsized(
+    if paint_sortable_header(
         ui,
         Rect::from_min_max(
             egui::pos2(x, rect.top()),
             egui::pos2(x + columns.name - 5.0, rect.bottom()),
         ),
         crate::i18n::tr(language, "name"),
+        egui::Id::unique(("sftp_sort", side, 0_u8)),
         header_font.clone(),
-        palette.muted,
+        palette,
         false,
-    );
+        *sort_state,
+        SftpSortColumn::Name,
+    ) {
+        sort_state.toggle(SftpSortColumn::Name);
+        sort_changed = true;
+    }
     x += columns.name;
     if remote {
         paint_ellipsized(
@@ -633,30 +654,42 @@ fn table_header(
             x += columns.owner;
         }
     }
-    paint_ellipsized(
+    if paint_sortable_header(
         ui,
         Rect::from_min_max(
             egui::pos2(x, rect.top()),
             egui::pos2(x + columns.size - 4.0, rect.bottom()),
         ),
         crate::i18n::tr(language, "size"),
+        egui::Id::unique(("sftp_sort", side, 1_u8)),
         header_font.clone(),
-        palette.muted,
+        palette,
         true,
-    );
+        *sort_state,
+        SftpSortColumn::Size,
+    ) {
+        sort_state.toggle(SftpSortColumn::Size);
+        sort_changed = true;
+    }
     x += columns.size;
-    if columns.date > 0.0 {
-        paint_ellipsized(
+    if columns.date > 0.0
+        && paint_sortable_header(
             ui,
             Rect::from_min_max(
                 egui::pos2(x + 4.0, rect.top()),
                 egui::pos2(x + columns.date - 4.0, rect.bottom()),
             ),
             crate::i18n::tr(language, "modified"),
+            egui::Id::unique(("sftp_sort", side, 2_u8)),
             header_font,
-            palette.muted,
+            palette,
             false,
-        );
+            *sort_state,
+            SftpSortColumn::Modified,
+        )
+    {
+        sort_state.toggle(SftpSortColumn::Modified);
+        sort_changed = true;
     }
 
     let resize = |x: f32, id: u8, adjust: &mut dyn FnMut(f32)| {
@@ -702,7 +735,7 @@ fn table_header(
             columns_state.size = (columns_state.size + delta).clamp(50.0, 140.0);
         });
     }
-    response
+    (response, sort_changed)
 }
 
 fn background_context_menu(
@@ -925,6 +958,76 @@ struct Columns {
     owner: f32,
     size: f32,
     date: f32,
+}
+
+fn paint_sortable_header(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    id: egui::Id,
+    font: FontId,
+    palette: Palette,
+    right_aligned: bool,
+    sort_state: SftpSort,
+    column: SftpSortColumn,
+) -> bool {
+    let response = ui.interact(rect, id, Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let active = sort_state.column == column;
+    let display = if active {
+        format!(
+            "{label} {}",
+            match sort_state.direction {
+                SftpSortDirection::Ascending => "↑",
+                SftpSortDirection::Descending => "↓",
+            }
+        )
+    } else {
+        label.to_owned()
+    };
+    paint_ellipsized(
+        ui,
+        rect,
+        &display,
+        font,
+        if active {
+            palette.accent
+        } else if response.hovered() {
+            palette.text
+        } else {
+            palette.muted
+        },
+        right_aligned,
+    );
+    response.clicked()
+}
+
+fn sort_entries(entries: &mut [FileEntry], sort: SftpSort) {
+    entries.sort_by(|left, right| {
+        right
+            .is_dir
+            .cmp(&left.is_dir)
+            .then_with(|| {
+                let ordering = match sort.column {
+                    SftpSortColumn::Name => compare_names(&left.name, &right.name),
+                    SftpSortColumn::Size => left.size.cmp(&right.size),
+                    SftpSortColumn::Modified => left.modified.cmp(&right.modified),
+                };
+                match sort.direction {
+                    SftpSortDirection::Ascending => ordering,
+                    SftpSortDirection::Descending => ordering.reverse(),
+                }
+            })
+            .then_with(|| compare_names(&left.name, &right.name))
+    });
+}
+
+fn compare_names(left: &str, right: &str) -> std::cmp::Ordering {
+    left.to_lowercase()
+        .cmp(&right.to_lowercase())
+        .then_with(|| left.cmp(right))
 }
 
 fn columns(width: f32, remote: bool, state: SftpColumnWidths) -> Columns {
@@ -1307,8 +1410,8 @@ pub(super) fn join_path(parent: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::update_selection;
-    use crate::domain::FileEntry;
+    use super::{sort_entries, update_selection};
+    use crate::domain::{FileEntry, SftpSort, SftpSortColumn, SftpSortDirection};
 
     fn entry(name: &str) -> FileEntry {
         FileEntry {
@@ -1397,5 +1500,49 @@ mod tests {
         update_selection(&mut selected, &mut anchor, &entries, 3, false, false);
         assert_eq!(selected, ["d"]);
         assert_eq!(anchor, Some(3));
+    }
+
+    #[test]
+    fn sorting_keeps_directories_first_and_uses_the_selected_column() {
+        let mut entries = vec![
+            FileEntry {
+                name: "zeta.txt".to_owned(),
+                size: 5,
+                modified: "2026-01-02 10:00".to_owned(),
+                ..entry("zeta.txt")
+            },
+            dir_entry("folder"),
+            FileEntry {
+                name: "alpha.txt".to_owned(),
+                size: 20,
+                modified: "2026-01-03 10:00".to_owned(),
+                ..entry("alpha.txt")
+            },
+        ];
+
+        sort_entries(
+            &mut entries,
+            SftpSort {
+                column: SftpSortColumn::Size,
+                direction: SftpSortDirection::Descending,
+            },
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["folder", "alpha.txt", "zeta.txt"]
+        );
+
+        let mut sort = SftpSort::default();
+        sort.toggle(SftpSortColumn::Size);
+        assert_eq!(sort.column, SftpSortColumn::Size);
+        assert_eq!(sort.direction, SftpSortDirection::Ascending);
+        sort.toggle(SftpSortColumn::Size);
+        assert_eq!(sort.direction, SftpSortDirection::Descending);
+        sort.toggle(SftpSortColumn::Modified);
+        assert_eq!(sort.column, SftpSortColumn::Modified);
+        assert_eq!(sort.direction, SftpSortDirection::Ascending);
     }
 }

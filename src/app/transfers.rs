@@ -139,6 +139,7 @@ impl ShellCoreApp {
                 group_name: file.group.clone(),
                 relative_path: file.relative_path.clone(),
                 worker_started: false,
+                resume_requested: false,
                 total_bytes: file.size.max(1) as f64,
                 transferred_bytes: 0.0,
                 speed_bps: 0.0,
@@ -278,6 +279,7 @@ impl ShellCoreApp {
             group_name: group_name.to_owned(),
             relative_path: entry.name.clone(),
             worker_started: false,
+            resume_requested: false,
             total_bytes: size.max(1) as f64,
             transferred_bytes: 0.0,
             speed_bps: 0.0,
@@ -320,6 +322,7 @@ impl ShellCoreApp {
                     task.destination,
                     task.total_bytes as u64,
                     self.settings.transfer_conflict,
+                    task.resume_requested,
                 ),
                 TransferRoute::Download { source_session_id } => self.ssh.download(
                     source_session_id,
@@ -328,6 +331,7 @@ impl ShellCoreApp {
                     task.destination,
                     task.total_bytes as u64,
                     self.settings.transfer_conflict,
+                    task.resume_requested,
                 ),
                 TransferRoute::Remote {
                     source_session_id,
@@ -341,6 +345,7 @@ impl ShellCoreApp {
                         task.destination,
                         task.total_bytes as u64,
                         self.settings.transfer_conflict,
+                        task.resume_requested,
                     )
                 }
             };
@@ -374,15 +379,21 @@ impl ShellCoreApp {
         let Some(task) = self.transfers.iter_mut().find(|task| task.id == id) else {
             return;
         };
-        if task.status != TransferStatus::Paused {
-            return;
-        }
-        if task.worker_started {
-            if self.ssh.resume_transfer(id) {
-                task.status = TransferStatus::Active;
+        match task.status {
+            TransferStatus::Failed => {
+                prepare_failed_transfer_for_resume(task);
             }
-        } else {
-            task.status = TransferStatus::Queued;
+            TransferStatus::Paused if task.worker_started => {
+                if self.ssh.resume_transfer(id) {
+                    task.status = TransferStatus::Active;
+                } else {
+                    return;
+                }
+            }
+            TransferStatus::Paused => {
+                task.status = TransferStatus::Queued;
+            }
+            _ => return,
         }
         self.pump_transfer_queue();
     }
@@ -417,7 +428,9 @@ impl ShellCoreApp {
                 self.transfers
                     .iter()
                     .find(|task| task.id == *id)
-                    .is_some_and(|task| task.status == TransferStatus::Paused)
+                    .is_some_and(|task| {
+                        matches!(task.status, TransferStatus::Paused | TransferStatus::Failed)
+                    })
             })
             .collect::<Vec<_>>();
         for id in ids {
@@ -528,6 +541,13 @@ fn launchable_transfer_ids(tasks: &[TransferTask], limit: usize) -> Vec<u64> {
         .collect()
 }
 
+fn prepare_failed_transfer_for_resume(task: &mut TransferTask) {
+    task.status = TransferStatus::Queued;
+    task.worker_started = false;
+    task.resume_requested = task.transferred_bytes > 0.0;
+    task.speed_bps = 0.0;
+}
+
 #[derive(Default)]
 struct UploadTree {
     directories: Vec<String>,
@@ -635,7 +655,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        collect_upload_tree, launchable_transfer_ids, promote_transfer_in, task_is_in_folder,
+        collect_upload_tree, launchable_transfer_ids, prepare_failed_transfer_for_resume,
+        promote_transfer_in, task_is_in_folder,
     };
     use crate::domain::{
         TransferDestination, TransferDirection, TransferRoute, TransferStatus, TransferTask,
@@ -705,6 +726,7 @@ mod tests {
             group_name: "folder".to_owned(),
             relative_path: format!("file-{id}"),
             worker_started: status == TransferStatus::Active,
+            resume_requested: false,
             total_bytes: 1.0,
             transferred_bytes: 0.0,
             speed_bps: 0.0,
@@ -768,5 +790,20 @@ mod tests {
             vec![4, 1, 2, 3]
         );
         assert_eq!(launchable_transfer_ids(&tasks, 3), vec![4, 2]);
+    }
+
+    #[test]
+    fn failed_transfer_with_partial_progress_requests_resume() {
+        let mut partial = transfer(1, TransferStatus::Failed);
+        partial.transferred_bytes = 512.0;
+        prepare_failed_transfer_for_resume(&mut partial);
+        assert_eq!(partial.status, TransferStatus::Queued);
+        assert!(partial.resume_requested);
+        assert!(!partial.worker_started);
+
+        let mut untouched = transfer(2, TransferStatus::Failed);
+        prepare_failed_transfer_for_resume(&mut untouched);
+        assert_eq!(untouched.status, TransferStatus::Queued);
+        assert!(!untouched.resume_requested);
     }
 }

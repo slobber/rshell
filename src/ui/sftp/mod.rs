@@ -98,7 +98,7 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
             let mut download = false;
             let mut left_rect = Rect::NOTHING;
             let mut right_rect = Rect::NOTHING;
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 left_rect = ui
                     .allocate_ui_with_layout(
@@ -118,6 +118,7 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                                 &mut tab.local_selected,
                                 &mut tab.local_anchor,
                                 &mut tab.local_columns,
+                                &mut tab.local_sort,
                                 left_remote,
                                 left_host.as_ref(),
                                 Some(&connected_hosts),
@@ -224,6 +225,7 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                                 &mut tab.remote_selected,
                                 &mut tab.remote_anchor,
                                 &mut tab.remote_columns,
+                                &mut tab.remote_sort,
                                 true,
                                 Some(&host),
                                 Some(&right_choices),

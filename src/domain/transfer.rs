@@ -88,6 +88,7 @@ pub struct TransferTask {
     pub group_name: String,
     pub relative_path: String,
     pub worker_started: bool,
+    pub resume_requested: bool,
     pub total_bytes: f64,
     pub transferred_bytes: f64,
     pub speed_bps: f64,
