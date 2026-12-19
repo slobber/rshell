@@ -70,9 +70,8 @@ impl ShellCoreApp {
         let group_id = self.next_transfer_group_id;
         self.next_transfer_group_id += 1;
         let group_name = match direction {
-            TransferDirection::Upload => tab.remote_cwd.clone(),
-            TransferDirection::Download if left_remote => tab.local_cwd.clone(),
-            TransferDirection::Download => tab.local_cwd.clone(),
+            TransferDirection::Upload => tab.local_cwd.clone(),
+            TransferDirection::Download => tab.remote_cwd.clone(),
             TransferDirection::RemoteToRemote => return,
         };
         let mut queued = 0;
@@ -574,18 +573,28 @@ fn collect_upload_tree(paths: &[PathBuf], destination_dir: &str) -> UploadTree {
             continue;
         };
         let remote = join_remote(destination_dir, name);
+        let absolute_path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+        let source_path = crate::local_fs::display_path(&absolute_path);
         if file_type.is_symlink() {
             continue;
         }
         if file_type.is_dir() {
             tree.directories.push(remote.clone());
-            collect_directory_tree(path, &remote, "", name, &mut tree);
+            collect_directory_tree(path, &remote, "", &source_path, &mut tree);
         } else if file_type.is_file() {
+            let source_parent = path
+                .parent()
+                .map(|parent| {
+                    std::path::absolute(parent)
+                        .map(|parent| crate::local_fs::display_path(&parent))
+                        .unwrap_or_else(|_| parent.display().to_string())
+                })
+                .unwrap_or_else(|| destination_dir.to_owned());
             tree.files.push(UploadFile {
                 local: path.clone(),
                 remote,
                 name: name.to_owned(),
-                group: destination_dir.to_owned(),
+                group: source_parent,
                 relative_path: name.to_owned(),
                 size: metadata.len(),
             });
@@ -691,6 +700,16 @@ mod tests {
         assert_eq!(paths.len(), 2);
         assert!(paths.contains(&format!("{root}/a.txt")));
         assert!(paths.contains(&format!("{root}/sub/b.txt")));
+        let source_group = std::path::absolute(&base).unwrap();
+        let source_group = crate::local_fs::display_path(&source_group);
+        assert!(tree
+            .files
+            .iter()
+            .all(|file| file.group == source_group));
+        assert!(tree
+            .files
+            .iter()
+            .any(|file| file.relative_path == "sub/b.txt"));
 
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -701,11 +720,12 @@ mod tests {
         let file = base.join("a.txt");
         std::fs::write(&file, b"hello").unwrap();
 
-        let tree = collect_upload_tree(&[file], "/remote/");
+        let tree = collect_upload_tree(std::slice::from_ref(&file), "/remote/");
         assert!(tree.directories.is_empty());
         assert_eq!(tree.files.len(), 1);
         assert_eq!(tree.files[0].remote, "/remote/a.txt");
         assert_eq!(tree.files[0].size, 5);
+        assert_eq!(tree.files[0].group, crate::local_fs::display_path(&base));
 
         std::fs::remove_dir_all(&base).unwrap();
     }

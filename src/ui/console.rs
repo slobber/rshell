@@ -479,6 +479,158 @@ fn paint_without_ligatures(
     }
 }
 
+const TRANSFER_ACTION_WIDTH: f32 = 104.0;
+const TRANSFER_PROGRESS_WIDTH: f32 = 100.0;
+const TRANSFER_PROGRESS_HEIGHT: f32 = 6.0;
+const TRANSFER_ROW_HEIGHT: f32 = 24.0;
+
+#[derive(Clone, Copy, Default)]
+struct TransferAggregate {
+    progress: f32,
+    speed_bps: f64,
+    active: bool,
+    failed: bool,
+    paused: bool,
+    all_done: bool,
+}
+
+fn transfer_folder_key(group_id: u64, folder: &str) -> String {
+    format!("{group_id}\0{folder}")
+}
+
+fn transfer_in_folder(task: &crate::domain::TransferTask, folder: &str) -> bool {
+    task.relative_path == folder
+        || task
+            .relative_path
+            .strip_prefix(folder)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+fn aggregate_transfers(
+    tasks: &[crate::domain::TransferTask],
+    folder: Option<&str>,
+) -> TransferAggregate {
+    let mut aggregate = TransferAggregate {
+        all_done: true,
+        ..Default::default()
+    };
+    let mut total_bytes = 0.0_f64;
+    let mut transferred_bytes = 0.0_f64;
+    let mut task_count = 0_usize;
+    for task in tasks
+        .iter()
+        .filter(|task| folder.is_none_or(|folder| transfer_in_folder(task, folder)))
+    {
+        task_count += 1;
+        let total = task.total_bytes.max(1.0);
+        total_bytes += total;
+        transferred_bytes += if task.status == TransferStatus::Done {
+            total
+        } else {
+            task.transferred_bytes.clamp(0.0, total)
+        };
+        aggregate.active |= task.status == TransferStatus::Active;
+        aggregate.failed |= task.status == TransferStatus::Failed;
+        aggregate.paused |= task.status == TransferStatus::Paused;
+        aggregate.all_done &= task.status == TransferStatus::Done;
+        if task.status == TransferStatus::Active {
+            aggregate.speed_bps += task.speed_bps;
+        }
+    }
+    aggregate.progress = if total_bytes > 0.0 {
+        (transferred_bytes / total_bytes).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    aggregate.all_done &= task_count > 0;
+    aggregate
+}
+
+fn folder_progress_summary(ui: &mut Ui, aggregate: TransferAggregate, palette: Palette) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(220.0, TRANSFER_ROW_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            let color = if aggregate.active {
+                palette.cyan
+            } else if aggregate.failed {
+                palette.red
+            } else if aggregate.paused {
+                palette.amber
+            } else if aggregate.all_done {
+                palette.green
+            } else {
+                palette.muted
+            };
+            progress_bar(
+                ui,
+                aggregate.progress,
+                TRANSFER_PROGRESS_WIDTH,
+                TRANSFER_PROGRESS_HEIGHT,
+                color,
+                palette.raised,
+            );
+            ui.add_space(6.0);
+            let text = if aggregate.active {
+                format!(
+                    "{:.0}% · {:.1} MB/s",
+                    aggregate.progress * 100.0,
+                    aggregate.speed_bps / (1024.0 * 1024.0)
+                )
+            } else {
+                format!("{:.0}%", aggregate.progress * 100.0)
+            };
+            ui.label(
+                RichText::new(text)
+                    .size(12.0)
+                    .monospace()
+                    .color(if aggregate.all_done {
+                        palette.green
+                    } else {
+                        palette.text_soft
+                    }),
+            );
+        },
+    );
+}
+
+fn file_progress_summary(
+    ui: &mut Ui,
+    transfer: &crate::domain::TransferTask,
+    palette: Palette,
+    language: crate::i18n::Language,
+) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(310.0, TRANSFER_ROW_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            let bar_color = match transfer.status {
+                TransferStatus::Done => palette.green,
+                TransferStatus::Failed => palette.red,
+                TransferStatus::Skipped | TransferStatus::Paused => palette.amber,
+                TransferStatus::Queued => palette.muted,
+                TransferStatus::Active => palette.cyan,
+            };
+            progress_bar(
+                ui,
+                transfer.progress(),
+                TRANSFER_PROGRESS_WIDTH,
+                TRANSFER_PROGRESS_HEIGHT,
+                bar_color,
+                palette.raised,
+            );
+            ui.add_space(6.0);
+            let (status_text, status_color) = transfer_status(transfer, palette, language);
+            ui.label(
+                RichText::new(status_text)
+                    .size(12.0)
+                    .monospace()
+                    .color(status_color),
+            );
+        },
+    );
+}
+
 fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
     #[derive(Clone)]
     enum Action {
@@ -494,9 +646,11 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
         ResumeFolder(u64, String),
         PromoteFolder(u64, String),
         RemoveFolder(u64, String),
+        ToggleFolder(String),
     }
 
     let tasks = app.transfers.clone();
+    let collapsed_folders = app.collapsed_transfer_folders.clone();
     Frame::new()
         .fill(palette.canvas)
         .inner_margin(Margin::symmetric(7, 5))
@@ -523,12 +677,17 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
             let resume_transfer = app.t("resume_transfer").to_owned();
             let promote = app.t("promote_priority").to_owned();
             let remove = app.t("remove_from_queue").to_owned();
+            let collapse = app.t("collapse_folder").to_owned();
+            let expand = app.t("expand_folder").to_owned();
             let mut actions = Vec::new();
             ScrollArea::vertical()
                 .id_salt("console_transfers")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for (group_id, group_name, group_tasks) in &groups {
+                        let root_key = transfer_folder_key(*group_id, "");
+                        let root_collapsed = collapsed_folders.contains(&root_key);
+                        let root_aggregate = aggregate_transfers(group_tasks, None);
                         Frame::new()
                             .fill(palette.panel)
                             .stroke(Stroke::new(1.0, palette.border))
@@ -536,7 +695,33 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                             .inner_margin(Margin::symmetric(7, 3))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    crate::icons::image(ui, Icon::FolderOpen, 14.0, palette.amber);
+                                    ui.set_min_height(TRANSFER_ROW_HEIGHT);
+                                    if icon_button(
+                                        ui,
+                                        palette,
+                                        if root_collapsed {
+                                            Icon::ChevronRight
+                                        } else {
+                                            Icon::ChevronDown
+                                        },
+                                        12.0,
+                                        if root_collapsed { &expand } else { &collapse },
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(Action::ToggleFolder(root_key.clone()));
+                                    }
+                                    crate::icons::image(
+                                        ui,
+                                        if root_collapsed {
+                                            Icon::Folder
+                                        } else {
+                                            Icon::FolderOpen
+                                        },
+                                        14.0,
+                                        palette.amber,
+                                    );
                                     ui.label(
                                         RichText::new(group_name)
                                             .size(13.0)
@@ -550,6 +735,10 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                             .color(palette.muted),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(TRANSFER_ACTION_WIDTH, TRANSFER_ROW_HEIGHT),
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
                                         if icon_button(
                                             ui,
                                             palette,
@@ -612,10 +801,18 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                         {
                                             actions.push(Action::PauseGroup(*group_id));
                                         }
+                                            },
+                                        );
+                                        folder_progress_summary(ui, root_aggregate, palette);
                                     });
                                 });
                                 let mut rendered_directories = std::collections::HashSet::new();
-                                for transfer in group_tasks {
+                                let visible_tasks = if root_collapsed {
+                                    &group_tasks[..0]
+                                } else {
+                                    group_tasks.as_slice()
+                                };
+                                for transfer in visible_tasks {
                                     let components = transfer
                                         .relative_path
                                         .split('/')
@@ -623,24 +820,74 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                         .collect::<Vec<_>>();
                                     let file_name = components.last().copied().unwrap_or(&transfer.name);
                                     for depth in 0..components.len().saturating_sub(1) {
+                                        let ancestor_collapsed = (0..depth).any(|ancestor| {
+                                            let prefix = components[..=ancestor].join("/");
+                                            collapsed_folders.contains(&transfer_folder_key(
+                                                *group_id,
+                                                &prefix,
+                                            ))
+                                        });
+                                        if ancestor_collapsed {
+                                            continue;
+                                        }
                                         let directory = components[..=depth].join("/");
                                         if rendered_directories.insert(directory.clone()) {
+                                            let directory_key =
+                                                transfer_folder_key(*group_id, &directory);
+                                            let directory_collapsed =
+                                                collapsed_folders.contains(&directory_key);
+                                            let directory_progress =
+                                                aggregate_transfers(group_tasks, Some(&directory));
                                             ui.horizontal(|ui| {
+                                                ui.set_min_height(TRANSFER_ROW_HEIGHT);
                                                 ui.add_space(12.0 + depth as f32 * 15.0);
+                                                if icon_button(
+                                                    ui,
+                                                    palette,
+                                                    if directory_collapsed {
+                                                        Icon::ChevronRight
+                                                    } else {
+                                                        Icon::ChevronDown
+                                                    },
+                                                    11.0,
+                                                    if directory_collapsed {
+                                                        &expand
+                                                    } else {
+                                                        &collapse
+                                                    },
+                                                    false,
+                                                )
+                                                .clicked()
+                                                {
+                                                    actions.push(Action::ToggleFolder(
+                                                        directory_key.clone(),
+                                                    ));
+                                                }
                                                 crate::icons::image(
                                                     ui,
-                                                    Icon::Folder,
+                                                    if directory_collapsed {
+                                                        Icon::Folder
+                                                    } else {
+                                                        Icon::FolderOpen
+                                                    },
                                                     12.0,
                                                     palette.muted,
                                                 );
                                                 ui.label(
-                                                    RichText::new(components[depth])
+                                                    RichText::new(&directory)
                                                         .size(12.0)
                                                         .color(palette.text_soft),
                                                 );
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(
+                                                                TRANSFER_ACTION_WIDTH,
+                                                                TRANSFER_ROW_HEIGHT,
+                                                            ),
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
                                                         if icon_button(
                                                             ui,
                                                             palette,
@@ -740,10 +987,28 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                                                 directory.clone(),
                                                             ));
                                                         }
+                                                            },
+                                                        );
+                                                        folder_progress_summary(
+                                                            ui,
+                                                            directory_progress,
+                                                            palette,
+                                                        );
                                                     },
                                                 );
                                             });
                                         }
+                                    }
+                                    let file_hidden =
+                                        (0..components.len().saturating_sub(1)).any(|depth| {
+                                            let prefix = components[..=depth].join("/");
+                                            collapsed_folders.contains(&transfer_folder_key(
+                                                *group_id,
+                                                &prefix,
+                                            ))
+                                        });
+                                    if file_hidden {
+                                        continue;
                                     }
                                     let depth = components.len().saturating_sub(1);
                                     Frame::new()
@@ -751,6 +1016,7 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                         .corner_radius(CornerRadius::same(2))
                                         .inner_margin(Margin::symmetric(4, 2))
                                         .show(ui, |ui| {
+                                            ui.set_min_height(TRANSFER_ROW_HEIGHT);
                                             ui.horizontal(|ui| {
                                                 ui.add_space(12.0 + depth as f32 * 15.0);
                                                 let icon = match transfer.direction {
@@ -778,6 +1044,13 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(
+                                                                TRANSFER_ACTION_WIDTH,
+                                                                TRANSFER_ROW_HEIGHT,
+                                                            ),
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
                                                         if icon_button(
                                                             ui,
                                                             palette,
@@ -862,31 +1135,13 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                                                             }
                                                             _ => {}
                                                         }
-                                                        let (status_text, status_color) =
-                                                            transfer_status(transfer, palette);
-                                                        ui.label(
-                                                            RichText::new(status_text)
-                                                                .size(12.0)
-                                                                .monospace()
-                                                                .color(status_color),
+                                                            },
                                                         );
-                                                        let bar_color = match transfer.status {
-                                                            TransferStatus::Done => palette.green,
-                                                            TransferStatus::Failed => palette.red,
-                                                            TransferStatus::Skipped
-                                                            | TransferStatus::Paused => {
-                                                                palette.amber
-                                                            }
-                                                            TransferStatus::Queued => palette.muted,
-                                                            TransferStatus::Active => palette.cyan,
-                                                        };
-                                                        progress_bar(
+                                                        file_progress_summary(
                                                             ui,
-                                                            transfer.progress(),
-                                                            100.0,
-                                                            4.0,
-                                                            bar_color,
-                                                            palette.raised,
+                                                            transfer,
+                                                            palette,
+                                                            app.settings.language,
                                                         );
                                                     },
                                                 );
@@ -918,6 +1173,11 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                     Action::RemoveFolder(group_id, folder) => {
                         app.remove_transfer_folder(group_id, &folder)
                     }
+                    Action::ToggleFolder(key) => {
+                        if !app.collapsed_transfer_folders.remove(&key) {
+                            app.collapsed_transfer_folders.insert(key);
+                        }
+                    }
                 }
             }
         });
@@ -926,21 +1186,28 @@ fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
 fn transfer_status(
     transfer: &crate::domain::TransferTask,
     palette: Palette,
+    language: crate::i18n::Language,
 ) -> (String, egui::Color32) {
+    let tr = |key| crate::i18n::tr(language, key);
     match transfer.status {
-        TransferStatus::Queued => ("QUEUED".to_owned(), palette.muted),
-        TransferStatus::Paused => ("PAUSED".to_owned(), palette.amber),
+        TransferStatus::Queued => (tr("queued").to_owned(), palette.muted),
+        TransferStatus::Paused => (tr("paused").to_owned(), palette.amber),
         TransferStatus::Done => (
-            format!("DONE · {}", format_bytes(transfer.total_bytes as u64)),
+            format!(
+                "{} · {}",
+                tr("done"),
+                format_bytes(transfer.total_bytes as u64)
+            ),
             palette.green,
         ),
-        TransferStatus::Failed => ("FAILED".to_owned(), palette.red),
-        TransferStatus::Skipped => ("SKIPPED".to_owned(), palette.amber),
+        TransferStatus::Failed => (tr("failed").to_owned(), palette.red),
+        TransferStatus::Skipped => (tr("skipped").to_owned(), palette.amber),
         TransferStatus::Active => (
             format!(
-                "{:.0}% · {:.1} MB/s · ETA {}",
+                "{:.0}% · {:.1} MB/s · {} {}",
                 transfer.progress() * 100.0,
                 transfer.speed_bps / (1024.0 * 1024.0),
+                tr("eta"),
                 transfer.eta()
             ),
             palette.text_soft,
@@ -959,6 +1226,42 @@ fn empty_console(ui: &mut Ui, palette: Palette, icon: Icon, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{
+        ThemeMode, TransferDestination, TransferDirection, TransferRoute, TransferStatus,
+        TransferTask,
+    };
+    use crate::i18n::Language;
+
+    fn transfer(
+        id: u64,
+        status: TransferStatus,
+        total_bytes: f64,
+        transferred_bytes: f64,
+        relative_path: &str,
+    ) -> TransferTask {
+        TransferTask {
+            id,
+            tab_id: 1,
+            name: relative_path.to_owned(),
+            direction: TransferDirection::Upload,
+            destination_side: TransferDestination::RightRemote,
+            source: String::new(),
+            destination: String::new(),
+            route: TransferRoute::Upload {
+                destination_session_id: 1,
+            },
+            group_id: 1,
+            group_name: r"D:\Source".to_owned(),
+            relative_path: relative_path.to_owned(),
+            worker_started: status == TransferStatus::Active,
+            resume_requested: false,
+            total_bytes,
+            transferred_bytes,
+            speed_bps: 0.0,
+            status,
+            logged_done: false,
+        }
+    }
 
     #[test]
     fn selected_logs_copy_in_display_order() {
@@ -1006,5 +1309,45 @@ mod tests {
             selected_log_text(&logs, selection),
             "[10:00:00.000] [INFO] only"
         );
+    }
+
+    #[test]
+    fn folder_progress_aggregates_nested_files_only() {
+        let tasks = vec![
+            transfer(
+                1,
+                TransferStatus::Active,
+                100.0,
+                50.0,
+                "nested/a.bin",
+            ),
+            transfer(2, TransferStatus::Queued, 100.0, 0.0, "nested/b.bin"),
+            transfer(3, TransferStatus::Done, 100.0, 100.0, "other.bin"),
+        ];
+
+        assert!((aggregate_transfers(&tasks, None).progress - 0.5).abs() < 0.001);
+        assert!((aggregate_transfers(&tasks, Some("nested")).progress - 0.25).abs() < 0.001);
+        assert!(aggregate_transfers(&tasks, Some("nested")).active);
+    }
+
+    #[test]
+    fn transfer_status_localizes_queue_and_eta_labels() {
+        let queued = transfer(1, TransferStatus::Queued, 100.0, 0.0, "a.bin");
+        assert_eq!(
+            transfer_status(&queued, Palette::for_mode(ThemeMode::Dark), Language::ZhCn).0,
+            "排队中"
+        );
+
+        let active = transfer(2, TransferStatus::Active, 100.0, 50.0, "b.bin");
+        let status =
+            transfer_status(&active, Palette::for_mode(ThemeMode::Dark), Language::ZhCn).0;
+        assert!(status.contains("剩余"));
+        let status = transfer_status(
+            &active,
+            Palette::for_mode(ThemeMode::Dark),
+            Language::EnUs,
+        )
+        .0;
+        assert!(status.contains("ETA"));
     }
 }

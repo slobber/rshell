@@ -102,6 +102,7 @@ impl ShellCoreApp {
             logs: Vec::new(),
             log_selection: None,
             transfers: Vec::new(),
+            collapsed_transfer_folders: HashSet::new(),
             tunnels: Vec::new(),
             tunnel_mode: crate::ssh::TunnelMode::Local,
             next_tunnel_id: 1,

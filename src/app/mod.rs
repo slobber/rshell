@@ -73,6 +73,7 @@ pub struct ShellCoreApp {
     pub logs: Vec<LogEntry>,
     pub log_selection: Option<LogSelection>,
     pub transfers: Vec<TransferTask>,
+    pub collapsed_transfer_folders: HashSet<String>,
     pub tunnels: Vec<Tunnel>,
     pub tunnel_mode: TunnelMode,
     pub next_tunnel_id: u64,

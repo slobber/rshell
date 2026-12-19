@@ -20,6 +20,7 @@ pub(super) struct BrowserAction {
     pub(super) source_change: Option<Option<u64>>,
     pub(super) copy: Option<Vec<String>>,
     pub(super) paste: bool,
+    pub(super) select_all: bool,
     pub(super) drop_files: Option<SftpDragPayload>,
     pub(super) transfer: Option<(TransferDirection, Vec<String>)>,
     pub(super) new_folder: bool,
@@ -336,6 +337,17 @@ pub(super) fn browser_pane(
         .is_some_and(|pointer| ui.max_rect().contains(pointer));
     if inline_rename.is_none()
         && pointer_over
+        && !path_response.has_focus()
+        && ui.input(|input| {
+            (input.modifiers.ctrl || input.modifiers.command)
+                && input.key_pressed(egui::Key::A)
+        })
+    {
+        *rename_pending = None;
+        select_all_entries(entries, selected, selection_anchor);
+    }
+    if inline_rename.is_none()
+        && pointer_over
         && selected.len() == 1
         && ui.memory(|memory| memory.focused().is_none())
         && ui.input(|input| input.key_pressed(egui::Key::F2))
@@ -583,6 +595,11 @@ pub(super) fn browser_pane(
     if refresh_response.clicked() {
         action.refresh = true;
     }
+    if action.select_all {
+        *inline_rename = None;
+        *rename_pending = None;
+        select_all_entries(entries, selected, selection_anchor);
+    }
     action
 }
 
@@ -758,6 +775,18 @@ fn background_context_menu(
         action.paste = true;
         ui.close();
     }
+    if context_menu_item(
+        ui,
+        palette,
+        Icon::SelectAll,
+        crate::i18n::tr(language, "select_all"),
+        "Ctrl+A",
+        true,
+        false,
+    ) {
+        action.select_all = true;
+        ui.close();
+    }
     context_menu_separator(ui, palette);
     if context_menu_item(
         ui,
@@ -841,6 +870,18 @@ fn entry_context_menu(
         false,
     ) {
         action.paste = true;
+        ui.close();
+    }
+    if context_menu_item(
+        ui,
+        palette,
+        Icon::SelectAll,
+        crate::i18n::tr(language, "select_all"),
+        "Ctrl+A",
+        true,
+        false,
+    ) {
+        action.select_all = true;
         ui.close();
     }
     context_menu_separator(ui, palette);
@@ -1087,6 +1128,16 @@ fn update_selection(
         selected.push(entry.name.clone());
     }
     *anchor = Some(index);
+}
+
+fn select_all_entries(
+    entries: &[FileEntry],
+    selected: &mut Vec<String>,
+    anchor: &mut Option<usize>,
+) {
+    selected.clear();
+    selected.extend(entries.iter().map(|entry| entry.name.clone()));
+    *anchor = (!entries.is_empty()).then_some(0);
 }
 
 fn paint_ellipsized(
@@ -1410,7 +1461,7 @@ pub(super) fn join_path(parent: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{sort_entries, update_selection};
+    use super::{select_all_entries, sort_entries, update_selection};
     use crate::domain::{FileEntry, SftpSort, SftpSortColumn, SftpSortDirection};
 
     fn entry(name: &str) -> FileEntry {
@@ -1500,6 +1551,18 @@ mod tests {
         update_selection(&mut selected, &mut anchor, &entries, 3, false, false);
         assert_eq!(selected, ["d"]);
         assert_eq!(anchor, Some(3));
+    }
+
+    #[test]
+    fn select_all_populates_every_entry_and_resets_the_anchor() {
+        let entries = vec![entry("a"), dir_entry("b"), entry("c")];
+        let mut selected = vec!["old".to_owned()];
+        let mut anchor = Some(2);
+
+        select_all_entries(&entries, &mut selected, &mut anchor);
+
+        assert_eq!(selected, ["a", "b", "c"]);
+        assert_eq!(anchor, Some(0));
     }
 
     #[test]
