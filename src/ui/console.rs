@@ -194,7 +194,14 @@ fn header(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
                         app.logs.clear();
                         app.log_selection = None;
                     }
-                    ConsoleTab::Transfers => app.transfers.clear(),
+                    ConsoleTab::Transfers => app.transfers.retain(|transfer| {
+                        matches!(
+                            transfer.status,
+                            TransferStatus::Queued
+                                | TransferStatus::Active
+                                | TransferStatus::Paused
+                        )
+                    }),
                 }
             }
             let mut auto_scroll = app.settings.auto_scroll;
@@ -473,95 +480,446 @@ fn paint_without_ligatures(
 }
 
 fn transfers(app: &mut ShellCoreApp, ui: &mut Ui, palette: Palette) {
+    #[derive(Clone)]
+    enum Action {
+        Pause(u64),
+        Resume(u64),
+        Promote(u64),
+        Remove(u64),
+        PauseGroup(u64),
+        ResumeGroup(u64),
+        PromoteGroup(u64),
+        RemoveGroup(u64),
+        PauseFolder(u64, String),
+        ResumeFolder(u64, String),
+        PromoteFolder(u64, String),
+        RemoveFolder(u64, String),
+    }
+
+    let tasks = app.transfers.clone();
     Frame::new()
         .fill(palette.canvas)
         .inner_margin(Margin::symmetric(7, 5))
         .show(ui, |ui| {
-            if app.transfers.is_empty() {
+            if tasks.is_empty() {
                 empty_console(ui, palette, Icon::CloudUpload, app.t("no_transfer_tasks"));
                 return;
             }
+            let mut groups: Vec<(u64, String, Vec<crate::domain::TransferTask>)> = Vec::new();
+            for task in tasks {
+                if let Some((_, _, group_tasks)) =
+                    groups.iter_mut().find(|(id, _, _)| *id == task.group_id)
+                {
+                    group_tasks.push(task);
+                } else {
+                    groups.push((task.group_id, task.group_name.clone(), vec![task]));
+                }
+            }
+            for (_, _, group_tasks) in &mut groups {
+                group_tasks.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+            }
+            let pause = app.t("pause").to_owned();
+            let resume = app.t("resume").to_owned();
+            let promote = app.t("promote_priority").to_owned();
+            let remove = app.t("remove_from_queue").to_owned();
+            let mut actions = Vec::new();
             ScrollArea::vertical()
                 .id_salt("console_transfers")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for transfer in &app.transfers {
+                    for (group_id, group_name, group_tasks) in &groups {
                         Frame::new()
                             .fill(palette.panel)
                             .stroke(Stroke::new(1.0, palette.border))
                             .corner_radius(CornerRadius::same(3))
-                            .inner_margin(Margin::symmetric(7, 4))
+                            .inner_margin(Margin::symmetric(7, 3))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    let icon = match transfer.direction {
-                                        crate::domain::TransferDirection::Upload => {
-                                            Icon::CloudUpload
-                                        }
-                                        crate::domain::TransferDirection::Download => {
-                                            Icon::CloudDownload
-                                        }
-                                        crate::domain::TransferDirection::RemoteToRemote => {
-                                            Icon::ArrowsExchange
-                                        }
-                                    };
-                                    crate::icons::image(ui, icon, 13.0, palette.cyan);
+                                    crate::icons::image(ui, Icon::FolderOpen, 14.0, palette.amber);
                                     ui.label(
-                                        RichText::new(&transfer.name)
+                                        RichText::new(group_name)
                                             .size(13.0)
+                                            .strong()
                                             .color(palette.text),
                                     );
+                                    ui.label(
+                                        RichText::new(format!("({})", group_tasks.len()))
+                                            .size(12.0)
+                                            .monospace()
+                                            .color(palette.muted),
+                                    );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let (status_text, status_color) = match transfer.status {
-                                            TransferStatus::Done => (
-                                                format!(
-                                                    "DONE · {}",
-                                                    format_bytes(transfer.total_bytes as u64)
-                                                ),
-                                                palette.green,
-                                            ),
-                                            TransferStatus::Failed => {
-                                                ("FAILED".to_owned(), palette.red)
-                                            }
-                                            TransferStatus::Skipped => {
-                                                ("SKIPPED".to_owned(), palette.amber)
-                                            }
-                                            TransferStatus::Active => (
-                                                format!(
-                                                    "{:.0}% · {:.1} MB/s · ETA {}",
-                                                    transfer.progress() * 100.0,
-                                                    transfer.speed_bps / (1024.0 * 1024.0),
-                                                    transfer.eta()
-                                                ),
-                                                palette.text_soft,
-                                            ),
-                                        };
-                                        ui.label(
-                                            RichText::new(status_text)
-                                                .size(13.0)
-                                                .monospace()
-                                                .color(status_color),
-                                        );
-                                        let bar_color = match transfer.status {
-                                            TransferStatus::Done => palette.green,
-                                            TransferStatus::Failed => palette.red,
-                                            TransferStatus::Skipped => palette.amber,
-                                            TransferStatus::Active => palette.cyan,
-                                        };
-                                        progress_bar(
+                                        if icon_button(
                                             ui,
-                                            transfer.progress(),
-                                            170.0,
-                                            5.0,
-                                            bar_color,
-                                            palette.raised,
-                                        );
+                                            palette,
+                                            Icon::Trash,
+                                            12.0,
+                                            &remove,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(Action::RemoveGroup(*group_id));
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            palette,
+                                            Icon::ArrowUp,
+                                            12.0,
+                                            &promote,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(Action::PromoteGroup(*group_id));
+                                        }
+                                        if group_tasks
+                                            .iter()
+                                            .any(|task| task.status == TransferStatus::Paused)
+                                            && icon_button(
+                                                ui,
+                                                palette,
+                                                Icon::Play,
+                                                12.0,
+                                                &resume,
+                                                false,
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(Action::ResumeGroup(*group_id));
+                                        }
+                                        if group_tasks.iter().any(|task| {
+                                            matches!(
+                                                task.status,
+                                                TransferStatus::Queued | TransferStatus::Active
+                                            )
+                                        }) && icon_button(
+                                            ui,
+                                            palette,
+                                            Icon::Pause,
+                                            12.0,
+                                            &pause,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(Action::PauseGroup(*group_id));
+                                        }
                                     });
                                 });
+                                let mut rendered_directories = std::collections::HashSet::new();
+                                for transfer in group_tasks {
+                                    let components = transfer
+                                        .relative_path
+                                        .split('/')
+                                        .filter(|part| !part.is_empty())
+                                        .collect::<Vec<_>>();
+                                    let file_name = components.last().copied().unwrap_or(&transfer.name);
+                                    for depth in 0..components.len().saturating_sub(1) {
+                                        let directory = components[..=depth].join("/");
+                                        if rendered_directories.insert(directory.clone()) {
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(12.0 + depth as f32 * 15.0);
+                                                crate::icons::image(
+                                                    ui,
+                                                    Icon::Folder,
+                                                    12.0,
+                                                    palette.muted,
+                                                );
+                                                ui.label(
+                                                    RichText::new(components[depth])
+                                                        .size(12.0)
+                                                        .color(palette.text_soft),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if icon_button(
+                                                            ui,
+                                                            palette,
+                                                            Icon::Trash,
+                                                            11.0,
+                                                            &remove,
+                                                            false,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            actions.push(Action::RemoveFolder(
+                                                                *group_id,
+                                                                directory.clone(),
+                                                            ));
+                                                        }
+                                                        let in_folder = |task: &&crate::domain::TransferTask| {
+                                                            task.relative_path == directory
+                                                                || task
+                                                                    .relative_path
+                                                                    .strip_prefix(&directory)
+                                                                    .is_some_and(|suffix| {
+                                                                        suffix.starts_with('/')
+                                                                    })
+                                                        };
+                                                        if group_tasks
+                                                            .iter()
+                                                            .filter(in_folder)
+                                                            .any(|task| {
+                                                                matches!(
+                                                                    task.status,
+                                                                    TransferStatus::Queued
+                                                                        | TransferStatus::Paused
+                                                                ) && !task.worker_started
+                                                            })
+                                                            && icon_button(
+                                                                ui,
+                                                                palette,
+                                                                Icon::ArrowUp,
+                                                                11.0,
+                                                                &promote,
+                                                                false,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(Action::PromoteFolder(
+                                                                *group_id,
+                                                                directory.clone(),
+                                                            ));
+                                                        }
+                                                        if group_tasks
+                                                            .iter()
+                                                            .filter(in_folder)
+                                                            .any(|task| {
+                                                                task.status
+                                                                    == TransferStatus::Paused
+                                                            })
+                                                            && icon_button(
+                                                                ui,
+                                                                palette,
+                                                                Icon::Play,
+                                                                11.0,
+                                                                &resume,
+                                                                false,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(Action::ResumeFolder(
+                                                                *group_id,
+                                                                directory.clone(),
+                                                            ));
+                                                        }
+                                                        if group_tasks
+                                                            .iter()
+                                                            .filter(in_folder)
+                                                            .any(|task| {
+                                                                matches!(
+                                                                    task.status,
+                                                                    TransferStatus::Queued
+                                                                        | TransferStatus::Active
+                                                                )
+                                                            })
+                                                            && icon_button(
+                                                                ui,
+                                                                palette,
+                                                                Icon::Pause,
+                                                                11.0,
+                                                                &pause,
+                                                                false,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(Action::PauseFolder(
+                                                                *group_id,
+                                                                directory.clone(),
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        }
+                                    }
+                                    let depth = components.len().saturating_sub(1);
+                                    Frame::new()
+                                        .fill(palette.canvas)
+                                        .corner_radius(CornerRadius::same(2))
+                                        .inner_margin(Margin::symmetric(4, 2))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(12.0 + depth as f32 * 15.0);
+                                                let icon = match transfer.direction {
+                                                    crate::domain::TransferDirection::Upload => {
+                                                        Icon::CloudUpload
+                                                    }
+                                                    crate::domain::TransferDirection::Download => {
+                                                        Icon::CloudDownload
+                                                    }
+                                                    crate::domain::TransferDirection::RemoteToRemote => {
+                                                        Icon::ArrowsExchange
+                                                    }
+                                                };
+                                                crate::icons::image(
+                                                    ui,
+                                                    icon,
+                                                    12.0,
+                                                    palette.cyan,
+                                                );
+                                                ui.label(
+                                                    RichText::new(file_name)
+                                                        .size(12.0)
+                                                        .color(palette.text),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if icon_button(
+                                                            ui,
+                                                            palette,
+                                                            Icon::Trash,
+                                                            11.0,
+                                                            &remove,
+                                                            false,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            actions.push(Action::Remove(
+                                                                transfer.id,
+                                                            ));
+                                                        }
+                                                        if matches!(
+                                                            transfer.status,
+                                                            TransferStatus::Queued
+                                                                | TransferStatus::Paused
+                                                        ) && !transfer.worker_started
+                                                            && icon_button(
+                                                                ui,
+                                                                palette,
+                                                                Icon::ArrowUp,
+                                                                11.0,
+                                                                &promote,
+                                                                false,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(Action::Promote(
+                                                                transfer.id,
+                                                            ));
+                                                        }
+                                                        match transfer.status {
+                                                            TransferStatus::Paused => {
+                                                                if icon_button(
+                                                                    ui,
+                                                                    palette,
+                                                                    Icon::Play,
+                                                                    11.0,
+                                                                    &resume,
+                                                                    false,
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    actions.push(Action::Resume(
+                                                                        transfer.id,
+                                                                    ));
+                                                                }
+                                                            }
+                                                            TransferStatus::Queued
+                                                            | TransferStatus::Active
+                                                                if icon_button(
+                                                                    ui,
+                                                                    palette,
+                                                                    Icon::Pause,
+                                                                    11.0,
+                                                                    &pause,
+                                                                    false,
+                                                                )
+                                                                .clicked() =>
+                                                            {
+                                                                actions.push(Action::Pause(
+                                                                    transfer.id,
+                                                                ));
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                        let (status_text, status_color) =
+                                                            transfer_status(transfer, palette);
+                                                        ui.label(
+                                                            RichText::new(status_text)
+                                                                .size(12.0)
+                                                                .monospace()
+                                                                .color(status_color),
+                                                        );
+                                                        let bar_color = match transfer.status {
+                                                            TransferStatus::Done => palette.green,
+                                                            TransferStatus::Failed => palette.red,
+                                                            TransferStatus::Skipped
+                                                            | TransferStatus::Paused => {
+                                                                palette.amber
+                                                            }
+                                                            TransferStatus::Queued => palette.muted,
+                                                            TransferStatus::Active => palette.cyan,
+                                                        };
+                                                        progress_bar(
+                                                            ui,
+                                                            transfer.progress(),
+                                                            100.0,
+                                                            4.0,
+                                                            bar_color,
+                                                            palette.raised,
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        });
+                                }
                             });
-                        ui.add_space(3.0);
                     }
                 });
+            for action in actions {
+                match action {
+                    Action::Pause(id) => app.pause_transfer(id),
+                    Action::Resume(id) => app.resume_transfer(id),
+                    Action::Promote(id) => app.promote_transfer(id),
+                    Action::Remove(id) => app.remove_transfer(id),
+                    Action::PauseGroup(id) => app.pause_transfer_group(id),
+                    Action::ResumeGroup(id) => app.resume_transfer_group(id),
+                    Action::PromoteGroup(id) => app.promote_transfer_group(id),
+                    Action::RemoveGroup(id) => app.remove_transfer_group(id),
+                    Action::PauseFolder(group_id, folder) => {
+                        app.pause_transfer_folder(group_id, &folder)
+                    }
+                    Action::ResumeFolder(group_id, folder) => {
+                        app.resume_transfer_folder(group_id, &folder)
+                    }
+                    Action::PromoteFolder(group_id, folder) => {
+                        app.promote_transfer_folder(group_id, &folder)
+                    }
+                    Action::RemoveFolder(group_id, folder) => {
+                        app.remove_transfer_folder(group_id, &folder)
+                    }
+                }
+            }
         });
+}
+
+fn transfer_status(
+    transfer: &crate::domain::TransferTask,
+    palette: Palette,
+) -> (String, egui::Color32) {
+    match transfer.status {
+        TransferStatus::Queued => ("QUEUED".to_owned(), palette.muted),
+        TransferStatus::Paused => ("PAUSED".to_owned(), palette.amber),
+        TransferStatus::Done => (
+            format!("DONE · {}", format_bytes(transfer.total_bytes as u64)),
+            palette.green,
+        ),
+        TransferStatus::Failed => ("FAILED".to_owned(), palette.red),
+        TransferStatus::Skipped => ("SKIPPED".to_owned(), palette.amber),
+        TransferStatus::Active => (
+            format!(
+                "{:.0}% · {:.1} MB/s · ETA {}",
+                transfer.progress() * 100.0,
+                transfer.speed_bps / (1024.0 * 1024.0),
+                transfer.eta()
+            ),
+            palette.text_soft,
+        ),
+    }
 }
 
 fn empty_console(ui: &mut Ui, palette: Palette, icon: Icon, text: &str) {

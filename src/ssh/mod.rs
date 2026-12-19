@@ -1,5 +1,9 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::{Read, SeekFrom, Write};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -182,6 +186,17 @@ pub enum SshEvent {
         transfer_id: u64,
         destination: String,
     },
+    TransferCancelled {
+        transfer_id: u64,
+    },
+    ClipboardFilesReady {
+        request_id: u64,
+        paths: Vec<PathBuf>,
+    },
+    ClipboardFilesFailed {
+        request_id: u64,
+        message: String,
+    },
     Notice {
         tab_id: u64,
         level: LogLevel,
@@ -207,6 +222,7 @@ enum SshCommand {
         remote_path: String,
         total_bytes: u64,
         conflict: TransferConflict,
+        control: Arc<TransferControl>,
     },
     Download {
         transfer_id: u64,
@@ -214,6 +230,7 @@ enum SshCommand {
         local_path: String,
         total_bytes: u64,
         conflict: TransferConflict,
+        control: Arc<TransferControl>,
     },
     SetPermissions {
         path: String,
@@ -256,7 +273,64 @@ pub struct SshManager {
     sftp_sessions: Arc<Mutex<HashMap<u64, Arc<SftpSession>>>>,
     events: Receiver<SshEvent>,
     event_tx: Sender<SshEvent>,
+    transfer_controls: Arc<Mutex<HashMap<u64, Arc<TransferControl>>>>,
     known_hosts: HashMap<String, String>,
+}
+
+const TRANSFER_CANCELLED: &str = "rshell-transfer-cancelled";
+const TRANSFER_RUNNING: u8 = 0;
+const TRANSFER_PAUSED: u8 = 1;
+const TRANSFER_CANCELLED_STATE: u8 = 2;
+
+struct TransferControl {
+    state: AtomicU8,
+}
+
+impl TransferControl {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(TRANSFER_RUNNING),
+        }
+    }
+
+    fn pause(&self) -> bool {
+        match self.state.compare_exchange(
+            TRANSFER_RUNNING,
+            TRANSFER_PAUSED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(state) => state == TRANSFER_PAUSED,
+        }
+    }
+
+    fn resume(&self) -> bool {
+        match self.state.compare_exchange(
+            TRANSFER_PAUSED,
+            TRANSFER_RUNNING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(state) => state == TRANSFER_RUNNING,
+        }
+    }
+
+    fn cancel(&self) {
+        self.state
+            .store(TRANSFER_CANCELLED_STATE, Ordering::Release);
+    }
+
+    async fn wait_until_runnable(&self) -> Result<(), String> {
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                TRANSFER_RUNNING => return Ok(()),
+                TRANSFER_CANCELLED_STATE => return Err(TRANSFER_CANCELLED.to_owned()),
+                _ => tokio::time::sleep(Duration::from_millis(40)).await,
+            }
+        }
+    }
 }
 
 impl SshManager {
@@ -267,6 +341,7 @@ impl SshManager {
             sftp_sessions: Arc::new(Mutex::new(HashMap::new())),
             events,
             event_tx,
+            transfer_controls: Arc::new(Mutex::new(HashMap::new())),
             known_hosts,
         }
     }
@@ -465,7 +540,8 @@ impl SshManager {
         total_bytes: u64,
         conflict: TransferConflict,
     ) -> bool {
-        self.send(
+        let control = self.register_transfer_control(transfer_id);
+        let accepted = self.send(
             tab_id,
             SshCommand::Upload {
                 transfer_id,
@@ -473,8 +549,13 @@ impl SshManager {
                 remote_path,
                 total_bytes,
                 conflict,
+                control,
             },
-        )
+        );
+        if !accepted {
+            self.remove_transfer_control(transfer_id);
+        }
+        accepted
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -487,7 +568,8 @@ impl SshManager {
         total_bytes: u64,
         conflict: TransferConflict,
     ) -> bool {
-        self.send(
+        let control = self.register_transfer_control(transfer_id);
+        let accepted = self.send(
             tab_id,
             SshCommand::Download {
                 transfer_id,
@@ -495,8 +577,13 @@ impl SshManager {
                 local_path,
                 total_bytes,
                 conflict,
+                control,
             },
-        )
+        );
+        if !accepted {
+            self.remove_transfer_control(transfer_id);
+        }
+        accepted
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -523,7 +610,9 @@ impl SshManager {
             (source, destination)
         };
         let events = self.event_tx.clone();
-        std::thread::Builder::new()
+        let control = self.register_transfer_control(transfer_id);
+        let controls = self.transfer_controls.clone();
+        let spawned = std::thread::Builder::new()
             .name(format!("rshell-sftp-copy-{transfer_id}"))
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -532,6 +621,9 @@ impl SshManager {
                 {
                     Ok(runtime) => runtime,
                     Err(error) => {
+                        if let Ok(mut controls) = controls.lock() {
+                            controls.remove(&transfer_id);
+                        }
                         let _ = events.send(SshEvent::TransferFailed {
                             transfer_id,
                             message: format!("Could not start remote copy runtime: {error}"),
@@ -549,17 +641,119 @@ impl SshManager {
                         total_bytes,
                         conflict,
                         events.clone(),
+                        &control,
                     )
                     .await
                     {
-                        let _ = events.send(SshEvent::TransferFailed {
-                            transfer_id,
-                            message: error,
+                        let _ = events.send(if error == TRANSFER_CANCELLED {
+                            SshEvent::TransferCancelled { transfer_id }
+                        } else {
+                            SshEvent::TransferFailed {
+                                transfer_id,
+                                message: error,
+                            }
                         });
                     }
+                    if let Ok(mut controls) = controls.lock() {
+                        controls.remove(&transfer_id);
+                    }
                 });
+            });
+        if spawned.is_err() {
+            self.remove_transfer_control(transfer_id);
+        }
+        spawned.is_ok()
+    }
+
+    pub fn stage_remote_paths_for_clipboard(
+        &self,
+        request_id: u64,
+        session_id: u64,
+        remote_paths: Vec<String>,
+    ) -> bool {
+        let sftp = {
+            let Ok(sessions) = self.sftp_sessions.lock() else {
+                return false;
+            };
+            let Some(sftp) = sessions.get(&session_id).cloned() else {
+                return false;
+            };
+            sftp
+        };
+        let events = self.event_tx.clone();
+        std::thread::Builder::new()
+            .name(format!("rshell-clipboard-files-{request_id}"))
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| format!("Could not start clipboard runtime: {error}"))
+                    .and_then(|runtime| {
+                        runtime.block_on(stage_remote_files_for_clipboard(sftp, &remote_paths))
+                    });
+                match result {
+                    Ok(paths) => {
+                        let _ = events.send(SshEvent::ClipboardFilesReady { request_id, paths });
+                    }
+                    Err(message) => {
+                        let _ = events.send(SshEvent::ClipboardFilesFailed {
+                            request_id,
+                            message,
+                        });
+                    }
+                }
             })
             .is_ok()
+    }
+
+    pub fn pause_transfer(&self, transfer_id: u64) -> bool {
+        self.transfer_controls
+            .lock()
+            .ok()
+            .and_then(|controls| controls.get(&transfer_id).map(|control| control.pause()))
+            .unwrap_or(false)
+    }
+
+    pub fn resume_transfer(&self, transfer_id: u64) -> bool {
+        self.transfer_controls
+            .lock()
+            .ok()
+            .and_then(|controls| controls.get(&transfer_id).map(|control| control.resume()))
+            .unwrap_or(false)
+    }
+
+    pub fn cancel_transfer(&self, transfer_id: u64) -> bool {
+        let Some(control) = self
+            .transfer_controls
+            .lock()
+            .ok()
+            .and_then(|controls| controls.get(&transfer_id).cloned())
+        else {
+            return false;
+        };
+        control.cancel();
+        true
+    }
+
+    pub fn finish_transfer(&self, transfer_id: u64) {
+        self.remove_transfer_control(transfer_id);
+    }
+
+    fn register_transfer_control(&self, transfer_id: u64) -> Arc<TransferControl> {
+        let mut controls = self
+            .transfer_controls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        controls
+            .entry(transfer_id)
+            .or_insert_with(|| Arc::new(TransferControl::new()))
+            .clone()
+    }
+
+    fn remove_transfer_control(&self, transfer_id: u64) {
+        if let Ok(mut controls) = self.transfer_controls.lock() {
+            controls.remove(&transfer_id);
+        }
     }
 
     pub fn set_remote_permissions(&self, tab_id: u64, path: String, mode: String) -> bool {
@@ -1314,6 +1508,7 @@ async fn run_worker(request: WorkerRequest) {
                 remote_path,
                 total_bytes,
                 conflict,
+                control,
             } => {
                 if let Some(sftp) = worker.sftp.clone() {
                     let events = worker.events.clone();
@@ -1326,12 +1521,17 @@ async fn run_worker(request: WorkerRequest) {
                             total_bytes,
                             conflict,
                             events.clone(),
+                            &control,
                         )
                         .await
                         {
-                            let _ = events.send(SshEvent::TransferFailed {
-                                transfer_id,
-                                message: error,
+                            let _ = events.send(if error == TRANSFER_CANCELLED {
+                                SshEvent::TransferCancelled { transfer_id }
+                            } else {
+                                SshEvent::TransferFailed {
+                                    transfer_id,
+                                    message: error,
+                                }
                             });
                         }
                     });
@@ -1348,6 +1548,7 @@ async fn run_worker(request: WorkerRequest) {
                 local_path,
                 total_bytes,
                 conflict,
+                control,
             } => {
                 if let Some(sftp) = worker.sftp.clone() {
                     let events = worker.events.clone();
@@ -1360,12 +1561,17 @@ async fn run_worker(request: WorkerRequest) {
                             total_bytes,
                             conflict,
                             events.clone(),
+                            &control,
                         )
                         .await
                         {
-                            let _ = events.send(SshEvent::TransferFailed {
-                                transfer_id,
-                                message: error,
+                            let _ = events.send(if error == TRANSFER_CANCELLED {
+                                SshEvent::TransferCancelled { transfer_id }
+                            } else {
+                                SshEvent::TransferFailed {
+                                    transfer_id,
+                                    message: error,
+                                }
                             });
                         }
                     });
@@ -2293,6 +2499,7 @@ async fn upload_file(
     total_bytes: u64,
     conflict: TransferConflict,
     events: Sender<SshEvent>,
+    control: &Arc<TransferControl>,
 ) -> Result<(), String> {
     let Some(remote_path) =
         resolve_remote_conflict(&sftp, &remote_path, conflict, transfer_id, &events).await
@@ -2314,6 +2521,7 @@ async fn upload_file(
             total_bytes,
             attempt > 0,
             &events,
+            control,
         )
         .await
         {
@@ -2324,6 +2532,7 @@ async fn upload_file(
                 });
                 return Ok(());
             }
+            Err(error) if error == TRANSFER_CANCELLED => return Err(error),
             Err(error) => last_error = error,
         }
     }
@@ -2339,6 +2548,7 @@ async fn upload_attempt(
     total_bytes: u64,
     resume: bool,
     events: &Sender<SshEvent>,
+    control: &Arc<TransferControl>,
 ) -> Result<(), String> {
     let mut local = tokio::fs::File::open(local_path)
         .await
@@ -2384,6 +2594,7 @@ async fn upload_attempt(
         total_bytes,
         offset,
         events,
+        control,
     )
     .await?;
     remote
@@ -2402,6 +2613,7 @@ async fn download_file(
     total_bytes: u64,
     conflict: TransferConflict,
     events: Sender<SshEvent>,
+    control: &Arc<TransferControl>,
 ) -> Result<(), String> {
     let resolved = local_fs::resolve(&local_path);
     if let Some(parent) = resolved.parent() {
@@ -2428,6 +2640,7 @@ async fn download_file(
             total_bytes,
             attempt > 0,
             &events,
+            control,
         )
         .await
         {
@@ -2438,6 +2651,7 @@ async fn download_file(
                 });
                 return Ok(());
             }
+            Err(error) if error == TRANSFER_CANCELLED => return Err(error),
             Err(error) => last_error = error,
         }
     }
@@ -2453,6 +2667,7 @@ async fn download_attempt(
     total_bytes: u64,
     resume: bool,
     events: &Sender<SshEvent>,
+    control: &Arc<TransferControl>,
 ) -> Result<(), String> {
     let mut remote = sftp
         .open(remote_path)
@@ -2499,6 +2714,7 @@ async fn download_attempt(
         total_bytes,
         offset,
         events,
+        control,
     )
     .await?;
     local
@@ -2619,6 +2835,7 @@ async fn copy_between_remote(
     total_bytes: u64,
     conflict: TransferConflict,
     events: Sender<SshEvent>,
+    control: &Arc<TransferControl>,
 ) -> Result<(), String> {
     let Some(destination_path) =
         resolve_remote_conflict(&destination, &destination_path, conflict, transfer_id, &events)
@@ -2641,6 +2858,7 @@ async fn copy_between_remote(
             total_bytes,
             attempt > 0,
             &events,
+            control,
         )
         .await
         {
@@ -2651,6 +2869,7 @@ async fn copy_between_remote(
                 });
                 return Ok(());
             }
+            Err(error) if error == TRANSFER_CANCELLED => return Err(error),
             Err(error) => last_error = error,
         }
     }
@@ -2667,6 +2886,7 @@ async fn copy_remote_attempt(
     total_bytes: u64,
     resume: bool,
     events: &Sender<SshEvent>,
+    control: &Arc<TransferControl>,
 ) -> Result<(), String> {
     let mut source_file = source
         .open(source_path)
@@ -2713,6 +2933,7 @@ async fn copy_remote_attempt(
         total_bytes,
         offset,
         events,
+        control,
     )
     .await?;
     destination_file
@@ -2722,6 +2943,199 @@ async fn copy_remote_attempt(
     Ok(())
 }
 
+async fn stage_remote_files_for_clipboard(
+    sftp: Arc<SftpSession>,
+    remote_paths: &[String],
+) -> Result<Vec<PathBuf>, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let root = std::env::temp_dir()
+        .join("rshell-clipboard")
+        .join(format!("{}-{stamp}", std::process::id()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .map_err(|error| format!("Could not create clipboard staging directory: {error}"))?;
+
+    let result = async {
+        let mut staged = Vec::new();
+        for remote_path in remote_paths {
+            let remote_path = remote_path.trim_end_matches('/');
+            let Some(name) = remote_path
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+            else {
+                return Err("Cannot copy the remote root directory".to_owned());
+            };
+            let local_path = unique_staging_path(
+                &root,
+                &staging_file_name(name),
+                is_windows_reserved_name(name),
+            );
+            let metadata = sftp
+                .metadata(remote_path.to_owned())
+                .await
+                .map_err(|error| format!("Could not inspect {remote_path}: {error}"))?;
+            stage_remote_entry(
+                &sftp,
+                remote_path,
+                &local_path,
+                metadata.is_dir(),
+                metadata.is_regular(),
+            )
+            .await?;
+            staged.push(local_path);
+        }
+        if staged.is_empty() {
+            return Err("No remote files were selected".to_owned());
+        }
+        Ok(staged)
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+    result
+}
+
+fn stage_remote_entry<'a>(
+    sftp: &'a SftpSession,
+    remote_path: &'a str,
+    local_path: &'a std::path::Path,
+    is_dir: bool,
+    is_file: bool,
+) -> Pin<Box<dyn Future<Output = Result<(), String>> + 'a>> {
+    Box::pin(async move {
+        if is_dir {
+            tokio::fs::create_dir_all(local_path)
+                .await
+                .map_err(|error| format!("Could not create {}: {error}", local_path.display()))?;
+            let entries = sftp
+                .read_dir(remote_path.to_owned())
+                .await
+                .map_err(|error| {
+                    format!("Could not read remote directory {remote_path}: {error}")
+                })?;
+            let mut entries = entries.collect::<Vec<_>>();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let file_type = entry.file_type();
+                if file_type.is_symlink() || !(file_type.is_dir() || file_type.is_file()) {
+                    continue;
+                }
+                let name = entry.file_name();
+                let local_child = unique_staging_path(
+                    local_path,
+                    &staging_file_name(&name),
+                    is_windows_reserved_name(&name),
+                );
+                stage_remote_entry(
+                    sftp,
+                    &entry.path(),
+                    &local_child,
+                    file_type.is_dir(),
+                    file_type.is_file(),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        if !is_file {
+            return Err(format!("{remote_path} is not a regular file or directory"));
+        }
+        let mut remote = sftp
+            .open(remote_path.to_owned())
+            .await
+            .map_err(|error| format!("Could not open {remote_path}: {error}"))?;
+        if let Some(parent) = local_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+        }
+        let mut local = tokio::fs::File::create(local_path)
+            .await
+            .map_err(|error| format!("Could not create {}: {error}", local_path.display()))?;
+        tokio::io::copy(&mut remote, &mut local)
+            .await
+            .map_err(|error| format!("Could not copy {remote_path}: {error}"))?;
+        local
+            .flush()
+            .await
+            .map_err(|error| format!("Could not flush {}: {error}", local_path.display()))?;
+        let _ = remote.close().await;
+        Ok(())
+    })
+}
+
+fn unique_staging_path(root: &std::path::Path, name: &str, reserved: bool) -> PathBuf {
+    let name = if reserved {
+        format!("_{name}")
+    } else {
+        name.to_owned()
+    };
+    let mut candidate = root.join(&name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = std::path::Path::new(&name);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("file");
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    for index in 1_u32.. {
+        candidate = match extension {
+            Some(extension) => root.join(format!("{stem} ({index}).{extension}")),
+            None => root.join(format!("{stem} ({index})")),
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("the u32 staging suffix space is finite")
+}
+
+fn staging_file_name(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        let mut sanitized = name
+            .chars()
+            .map(|character| {
+                if character.is_control()
+                    || matches!(
+                        character,
+                        '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+                    )
+                {
+                    '_'
+                } else {
+                    character
+                }
+            })
+            .collect::<String>();
+        sanitized = sanitized.trim_end_matches([' ', '.']).to_owned();
+        if sanitized.is_empty() {
+            sanitized.push('_');
+        }
+        sanitized
+    }
+    #[cfg(not(windows))]
+    {
+        name.to_owned()
+    }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|number| number.len() == 1 && matches!(number.as_bytes()[0], b'1'..=b'9'))
+}
+
 async fn copy_with_progress<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -2729,6 +3143,7 @@ async fn copy_with_progress<R, W>(
     total_bytes: u64,
     offset: u64,
     events: &Sender<SshEvent>,
+    control: &Arc<TransferControl>,
 ) -> Result<(), String>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -2740,6 +3155,7 @@ where
     let started = Instant::now();
     let mut last_report = Instant::now();
     loop {
+        control.wait_until_runnable().await?;
         let read = reader
             .read(&mut buffer)
             .await
@@ -2887,7 +3303,10 @@ mod tests {
 
     #[test]
     fn conflict_rename_appends_a_suffix_before_the_extension() {
-        assert_eq!(renamed_remote_path("/srv/app.tar.gz", 1), "/srv/app.tar (1).gz");
+        assert_eq!(
+            renamed_remote_path("/srv/app.tar.gz", 1),
+            "/srv/app.tar (1).gz"
+        );
         assert_eq!(renamed_remote_path("/srv/README", 2), "/srv/README (2)");
         assert_eq!(renamed_remote_path("notes.txt", 1), "notes (1).txt");
         assert_eq!(

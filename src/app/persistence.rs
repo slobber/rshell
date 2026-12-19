@@ -112,6 +112,9 @@ pub(super) fn apply_settings_map(settings: &mut AppSettings, values: &HashMap<St
     if let Some(value) = values.get("transfer_conflict") {
         settings.transfer_conflict = crate::domain::TransferConflict::parse(value);
     }
+    if let Some(value) = values.get("transfer_concurrency") {
+        settings.transfer_concurrency = value.parse::<usize>().unwrap_or(3).clamp(1, 5);
+    }
     for action in ShortcutAction::ALL {
         if let Some(value) = values.get(&format!("shortcut.{}", action.key())) {
             settings.shortcuts.set(action, value.clone());
@@ -237,6 +240,10 @@ fn settings_map(settings: &AppSettings) -> HashMap<String, String> {
             "transfer_conflict".to_owned(),
             settings.transfer_conflict.as_str().to_owned(),
         ),
+        (
+            "transfer_concurrency".to_owned(),
+            settings.transfer_concurrency.clamp(1, 5).to_string(),
+        ),
     ]);
     for action in ShortcutAction::ALL {
         map.insert(
@@ -324,5 +331,25 @@ mod tests {
             settings_map(&settings).get("command_history_limit"),
             Some(&"10000".to_owned())
         );
+    }
+
+    #[test]
+    fn transfer_concurrency_is_persisted_and_limited_to_five() {
+        let mut settings = AppSettings::default();
+        apply_settings_map(
+            &mut settings,
+            &HashMap::from([("transfer_concurrency".to_owned(), "99".to_owned())]),
+        );
+        assert_eq!(settings.transfer_concurrency, 5);
+        assert_eq!(
+            settings_map(&settings).get("transfer_concurrency"),
+            Some(&"5".to_owned())
+        );
+
+        apply_settings_map(
+            &mut settings,
+            &HashMap::from([("transfer_concurrency".to_owned(), "0".to_owned())]),
+        );
+        assert_eq!(settings.transfer_concurrency, 1);
     }
 }

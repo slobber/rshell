@@ -40,7 +40,9 @@ pub enum TransferDestination {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferStatus {
+    Queued,
     Active,
+    Paused,
     Done,
     Failed,
     Skipped,
@@ -81,11 +83,30 @@ pub struct TransferTask {
     pub destination_side: TransferDestination,
     pub source: String,
     pub destination: String,
+    pub route: TransferRoute,
+    pub group_id: u64,
+    pub group_name: String,
+    pub relative_path: String,
+    pub worker_started: bool,
     pub total_bytes: f64,
     pub transferred_bytes: f64,
     pub speed_bps: f64,
     pub status: TransferStatus,
     pub logged_done: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferRoute {
+    Upload {
+        destination_session_id: u64,
+    },
+    Download {
+        source_session_id: u64,
+    },
+    Remote {
+        source_session_id: u64,
+        destination_session_id: u64,
+    },
 }
 
 impl TransferTask {

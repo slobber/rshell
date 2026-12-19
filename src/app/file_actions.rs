@@ -1,6 +1,66 @@
 use super::{EditorDialog, SftpFileDialog, SftpFileOperation, ShellCoreApp};
 
 impl ShellCoreApp {
+    pub(crate) fn copy_local_paths_to_clipboard(&mut self, paths: &[std::path::PathBuf]) {
+        if crate::ui::clipboard::copy_files_to_clipboard(paths) {
+            self.pending_clipboard_copy = None;
+            self.toast(self.t("files_copied"));
+        } else {
+            self.toast(self.t("clipboard_copy_failed"));
+        }
+    }
+
+    pub(crate) fn copy_remote_paths_to_clipboard(&mut self, session_id: u64, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let request_id = self.next_clipboard_copy_id;
+        self.next_clipboard_copy_id += 1;
+        if self
+            .ssh
+            .stage_remote_paths_for_clipboard(request_id, session_id, paths.to_vec())
+        {
+            self.pending_clipboard_copy = Some(request_id);
+            self.toast(self.t("preparing_copy"));
+        } else {
+            self.toast(self.t("clipboard_copy_failed"));
+        }
+    }
+
+    pub(crate) fn paste_clipboard_to_local(&mut self, tab_id: u64) {
+        let paths = crate::ui::clipboard::clipboard_files();
+        if paths.is_empty() {
+            self.toast(self.t("clipboard_no_files"));
+            return;
+        }
+        let Some(tab) = self.workspace.find_tab_mut(tab_id) else {
+            return;
+        };
+        let destination = crate::local_fs::resolve(&tab.local_cwd);
+        match crate::local_fs::copy_paths_to_directory(
+            &paths,
+            &destination,
+            self.settings.transfer_conflict,
+        ) {
+            Ok((copied, skipped)) if copied > 0 => {
+                crate::app::sessions::refresh_local_directory(tab);
+                self.toast(
+                    self.t("paste_complete")
+                        .replace("{count}", &copied.to_string())
+                        .replace("{skipped}", &skipped.to_string()),
+                );
+            }
+            Ok((_, skipped)) if skipped > 0 => {
+                self.toast(self.t("paste_skipped"));
+            }
+            Ok(_) => self.toast(self.t("clipboard_no_files")),
+            Err(error) => {
+                self.log(crate::domain::LogLevel::Error, error.clone());
+                self.toast(self.t("paste_failed").replace("{error}", &error));
+            }
+        }
+    }
+
     pub fn save_editor(&mut self, dialog: &EditorDialog) -> Result<(), String> {
         if dialog.remote {
             let tab_id = dialog

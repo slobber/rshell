@@ -489,10 +489,12 @@ impl ShellCoreApp {
                         .iter_mut()
                         .find(|transfer| transfer.id == transfer_id)
                     {
-                        transfer.status = TransferStatus::Active;
-                        transfer.transferred_bytes = transferred_bytes;
-                        transfer.total_bytes = total_bytes.max(1.0);
-                        transfer.speed_bps = speed_bps;
+                        if transfer.status != TransferStatus::Paused {
+                            transfer.status = TransferStatus::Active;
+                            transfer.transferred_bytes = transferred_bytes;
+                            transfer.total_bytes = total_bytes.max(1.0);
+                            transfer.speed_bps = speed_bps;
+                        }
                     }
                 }
                 SshEvent::TransferDone {
@@ -514,6 +516,7 @@ impl ShellCoreApp {
                         completed = Some(transfer.name.clone());
                         refresh = Some((transfer.tab_id, transfer.destination_side));
                     }
+                    self.ssh.finish_transfer(transfer_id);
                     if let Some(name) = completed {
                         self.log(LogLevel::Success, format!("[SFTP] '{name}' completed."));
                         if self.settings.taskbar_attention {
@@ -553,6 +556,7 @@ impl ShellCoreApp {
                             }
                         }
                     }
+                    self.pump_transfer_queue();
                 }
                 SshEvent::TransferFailed {
                     transfer_id,
@@ -573,6 +577,8 @@ impl ShellCoreApp {
                     } else {
                         self.log(LogLevel::Error, message);
                     }
+                    self.ssh.finish_transfer(transfer_id);
+                    self.pump_transfer_queue();
                 }
                 SshEvent::TransferSkipped {
                     transfer_id,
@@ -587,6 +593,8 @@ impl ShellCoreApp {
                         transfer.speed_bps = 0.0;
                     }
                     self.log(LogLevel::Warning, message);
+                    self.ssh.finish_transfer(transfer_id);
+                    self.pump_transfer_queue();
                 }
                 SshEvent::TransferRenamed {
                     transfer_id,
@@ -603,6 +611,30 @@ impl ShellCoreApp {
                         LogLevel::Transfer,
                         format!("[SFTP] Destination renamed to {destination}"),
                     );
+                }
+                SshEvent::TransferCancelled { transfer_id } => {
+                    self.ssh.finish_transfer(transfer_id);
+                    self.pump_transfer_queue();
+                }
+                SshEvent::ClipboardFilesReady { request_id, paths } => {
+                    if self.pending_clipboard_copy == Some(request_id) {
+                        self.pending_clipboard_copy = None;
+                        if !crate::ui::clipboard::copy_files_to_clipboard(&paths) {
+                            self.toast(self.t("clipboard_copy_failed"));
+                        } else {
+                            self.toast(self.t("files_copied"));
+                        }
+                    }
+                }
+                SshEvent::ClipboardFilesFailed {
+                    request_id,
+                    message,
+                } => {
+                    if self.pending_clipboard_copy == Some(request_id) {
+                        self.pending_clipboard_copy = None;
+                        self.log(LogLevel::Error, message);
+                        self.toast(self.t("clipboard_copy_failed"));
+                    }
                 }
                 SshEvent::TunnelStarted { tunnel_id, local } => {
                     if let Some(tunnel) = self

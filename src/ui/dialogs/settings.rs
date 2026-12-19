@@ -631,6 +631,20 @@ fn session_settings(
             }
         });
         settings_note(ui, palette, tr(lang, "transfer_conflict_hint"));
+        settings_row(ui, palette, tr(lang, "transfer_concurrency"), |ui| {
+            let mut concurrency = app.settings.transfer_concurrency as i32;
+            if ui
+                .add_sized(
+                    [96.0, 26.0],
+                    egui::DragValue::new(&mut concurrency).range(1..=5),
+                )
+                .changed()
+            {
+                app.settings.transfer_concurrency = concurrency.clamp(1, 5) as usize;
+                changes.terminal_settings_changed = true;
+            }
+        });
+        settings_note(ui, palette, tr(lang, "transfer_concurrency_hint"));
     });
 
     settings_group(ui, palette, tr(lang, "command_history"), |ui| {

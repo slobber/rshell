@@ -19,6 +19,7 @@ impl ShellCoreApp {
             crate::rdp::keyboard_capture::set_enabled(false);
         }
         self.poll_ssh_events(ctx);
+        self.pump_transfer_queue();
         self.poll_rdp_events(ctx);
         self.process_reconnects();
         self.process_startup_commands();

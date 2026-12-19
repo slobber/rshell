@@ -114,6 +114,9 @@ impl ShellCoreApp {
             tunnel_target_host: "127.0.0.1".to_owned(),
             tunnel_target_port: "80".to_owned(),
             next_transfer_id: 1,
+            next_transfer_group_id: 1,
+            next_clipboard_copy_id: 1,
+            pending_clipboard_copy: None,
             ssh: SshManager::new(known_hosts),
             rdp: RdpManager::new(),
             session_log: crate::session_log::SessionLogger::new(

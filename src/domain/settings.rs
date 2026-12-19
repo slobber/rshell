@@ -222,6 +222,7 @@ pub struct AppSettings {
     pub copy_on_select: bool,
     pub middle_click_paste: bool,
     pub transfer_conflict: crate::domain::TransferConflict,
+    pub transfer_concurrency: usize,
     pub shortcuts: ShortcutBindings,
 }
 
@@ -249,6 +250,7 @@ impl Default for AppSettings {
             copy_on_select: false,
             middle_click_paste: true,
             transfer_conflict: crate::domain::TransferConflict::Overwrite,
+            transfer_concurrency: 3,
             shortcuts: ShortcutBindings::default(),
         }
     }

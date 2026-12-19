@@ -281,12 +281,14 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                 tab.local_rename = None;
                 tab.local_rename_pending = None;
                 app.set_sftp_left_source(tab, source);
-            } else {
+            }
+            let left_remote_now = tab.left_host_id.is_some();
+            {
                 if local_action.go_up {
                     tab.local_path_suggestions.clear();
                     tab.local_rename = None;
                     tab.local_rename_pending = None;
-                    if left_remote {
+                    if left_remote_now {
                         tab.local_cwd = browser::parent_path(&tab.local_cwd, true);
                         tab.local_selected.clear();
                         tab.local_anchor = None;
@@ -302,10 +304,14 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                     tab.local_path_suggestions.clear();
                     tab.local_rename = None;
                     tab.local_rename_pending = None;
-                    tab.local_cwd = path;
+                    tab.local_cwd = if left_remote_now {
+                        path
+                    } else {
+                        crate::local_fs::normalize_local_path(&path)
+                    };
                     tab.local_selected.clear();
                     tab.local_anchor = None;
-                    if left_remote {
+                    if left_remote_now {
                         request_left_directory(app, tab);
                     } else {
                         crate::app::sessions::refresh_local_directory(tab);
@@ -315,14 +321,14 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                     tab.local_path_suggestions.clear();
                     tab.local_rename = None;
                     tab.local_rename_pending = None;
-                    tab.local_cwd = if left_remote {
+                    tab.local_cwd = if left_remote_now {
                         browser::join_path(&tab.local_cwd, &dir)
                     } else {
                         crate::local_fs::join(&tab.local_cwd, &dir)
                     };
                     tab.local_selected.clear();
                     tab.local_anchor = None;
-                    if left_remote {
+                    if left_remote_now {
                         request_left_directory(app, tab);
                     } else {
                         crate::app::sessions::refresh_local_directory(tab);
@@ -333,7 +339,7 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                     tab.local_rename_pending = None;
                     tab.local_selected.clear();
                     tab.local_anchor = None;
-                    if left_remote {
+                    if left_remote_now {
                         if let Some(session_id) = tab.left_session_id {
                             let old_path = browser::join_path(&tab.local_cwd, &old_name);
                             let new_path = browser::join_path(&tab.local_cwd, &new_name);
@@ -360,7 +366,7 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                     }
                 }
                 if local_action.refresh {
-                    if left_remote {
+                    if left_remote_now {
                         request_left_directory(app, tab);
                     } else {
                         crate::app::sessions::refresh_local_directory(tab);
@@ -370,12 +376,12 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                     tab.local_selected.clear();
                     tab.local_selected.push(name.clone());
                     tab.local_anchor = None;
-                    let path = if left_remote {
+                    let path = if left_remote_now {
                         browser::join_path(&tab.local_cwd, &name)
                     } else {
                         crate::local_fs::join(&tab.local_cwd, &name)
                     };
-                    if left_remote {
+                    if left_remote_now {
                         if let Some(session_id) = tab.left_session_id {
                             app.editor_dialog = Some(crate::app::EditorDialog {
                                 path: path.clone(),
@@ -400,6 +406,43 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                             Err(error) => app.log(crate::domain::LogLevel::Error, error),
                         }
                     }
+                }
+            }
+            if let Some(names) = local_action.copy {
+                if left_remote_now {
+                    if let Some(session_id) = tab.left_session_id {
+                        let paths = names
+                            .iter()
+                            .map(|name| browser::join_path(&tab.local_cwd, name))
+                            .collect::<Vec<_>>();
+                        app.copy_remote_paths_to_clipboard(session_id, &paths);
+                    }
+                } else {
+                    let paths = names
+                        .iter()
+                        .map(|name| {
+                            crate::local_fs::resolve(&crate::local_fs::join(&tab.local_cwd, name))
+                        })
+                        .collect::<Vec<_>>();
+                    app.copy_local_paths_to_clipboard(&paths);
+                }
+            }
+            if local_action.paste {
+                if left_remote_now {
+                    let paths = crate::ui::clipboard::clipboard_files();
+                    if paths.is_empty() {
+                        app.toast(app.t("clipboard_no_files"));
+                    } else if let Some(session_id) = tab.left_session_id {
+                        app.queue_upload_paths(
+                            tab,
+                            session_id,
+                            &tab.local_cwd,
+                            TransferDestination::LeftRemote,
+                            &paths,
+                        );
+                    }
+                } else {
+                    app.paste_clipboard_to_local(tab.id);
                 }
             }
             if let Some((direction, names)) = local_action.transfer {
@@ -590,6 +633,27 @@ pub fn draw(app: &mut ShellCoreApp, ui: &mut Ui, tab: &mut SessionTab, palette: 
                     copied: None,
                 });
                 app.ssh.hash_remote(tab.id, path);
+            }
+            if let Some(names) = remote_action.copy {
+                let paths = names
+                    .iter()
+                    .map(|name| browser::join_path(&tab.remote_cwd, name))
+                    .collect::<Vec<_>>();
+                app.copy_remote_paths_to_clipboard(tab.id, &paths);
+            }
+            if remote_action.paste {
+                let paths = crate::ui::clipboard::clipboard_files();
+                if paths.is_empty() {
+                    app.toast(app.t("clipboard_no_files"));
+                } else {
+                    app.queue_upload_paths(
+                        tab,
+                        tab.id,
+                        &tab.remote_cwd,
+                        TransferDestination::RightRemote,
+                        &paths,
+                    );
+                }
             }
             if let Some(payload) = local_action.drop_files {
                 if payload.source == SftpPaneSide::Right {

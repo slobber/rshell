@@ -15,6 +15,8 @@ pub(super) struct BrowserAction {
     pub(super) refresh: bool,
     pub(super) navigate: Option<String>,
     pub(super) source_change: Option<Option<u64>>,
+    pub(super) copy: Option<Vec<String>>,
+    pub(super) paste: bool,
     pub(super) drop_files: Option<SftpDragPayload>,
     pub(super) transfer: Option<(TransferDirection, Vec<String>)>,
     pub(super) new_folder: bool,
@@ -47,6 +49,8 @@ pub(super) fn browser_pane(
     palette: Palette,
 ) -> BrowserAction {
     let mut source_change = None;
+    let mut root_navigation = None;
+    let can_paste = crate::ui::clipboard::clipboard_has_files();
     let width = ui.available_width();
     let (header_rect, _) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::hover());
     ui.painter()
@@ -134,13 +138,22 @@ pub(super) fn browser_pane(
             .width(selector_width)
             .show(|ui| {
                 ui.set_min_width(selector_width);
-                if include_local
-                    && ui
-                        .selectable_label(header_host.is_none(), app.t("local"))
-                        .clicked()
-                {
-                    source_change = Some(None);
-                    ui.close();
+                if include_local {
+                    for (label, target) in crate::local_fs::navigation_roots() {
+                        let selected = header_host.is_none()
+                            && crate::local_fs::normalize_local_path(path)
+                                == crate::local_fs::normalize_local_path(&target);
+                        if ui.selectable_label(selected, label).clicked() {
+                            if header_host.is_some() {
+                                source_change = Some(None);
+                            }
+                            root_navigation = Some(target);
+                            ui.close();
+                        }
+                    }
+                    if !choices.is_empty() {
+                        ui.separator();
+                    }
                 }
                 for (host_id, name) in choices {
                     if ui
@@ -167,6 +180,7 @@ pub(super) fn browser_pane(
     }
     let mut action = BrowserAction {
         source_change,
+        navigate: root_navigation,
         ..Default::default()
     };
     let path_rect = Rect::from_min_max(
@@ -321,7 +335,7 @@ pub(super) fn browser_pane(
         });
     }
     table_header_response.context_menu(|ui| {
-        background_context_menu(ui, palette, app.settings.language, &mut action);
+        background_context_menu(ui, palette, app.settings.language, can_paste, &mut action);
     });
     if navigate_requested && !path_input.trim().is_empty() {
         action.navigate = Some(path_input.trim().to_owned());
@@ -454,6 +468,7 @@ pub(super) fn browser_pane(
                                         &drag_names,
                                         palette,
                                         app.settings.language,
+                                        can_paste,
                                         &mut action,
                                     );
                                 });
@@ -538,6 +553,7 @@ pub(super) fn browser_pane(
                                         ui,
                                         palette,
                                         app.settings.language,
+                                        can_paste,
                                         &mut action,
                                     );
                                 });
@@ -693,9 +709,23 @@ fn background_context_menu(
     ui: &mut Ui,
     palette: Palette,
     language: crate::i18n::Language,
+    can_paste: bool,
     action: &mut BrowserAction,
 ) {
     prepare_context_menu(ui, palette);
+    if context_menu_item(
+        ui,
+        palette,
+        Icon::Clipboard,
+        crate::i18n::tr(language, "paste"),
+        "",
+        can_paste,
+        false,
+    ) {
+        action.paste = true;
+        ui.close();
+    }
+    context_menu_separator(ui, palette);
     if context_menu_item(
         ui,
         palette,
@@ -731,6 +761,7 @@ fn entry_context_menu(
     selected_names: &[String],
     palette: Palette,
     language: crate::i18n::Language,
+    can_paste: bool,
     action: &mut BrowserAction,
 ) {
     prepare_context_menu(ui, palette);
@@ -752,6 +783,31 @@ fn entry_context_menu(
         } else {
             action.open_file = Some(entry.name.clone());
         }
+        ui.close();
+    }
+    context_menu_separator(ui, palette);
+    if context_menu_item(
+        ui,
+        palette,
+        Icon::Copy,
+        crate::i18n::tr(language, "copy"),
+        "",
+        true,
+        false,
+    ) {
+        action.copy = Some(selected_names.to_vec());
+        ui.close();
+    }
+    if context_menu_item(
+        ui,
+        palette,
+        Icon::Clipboard,
+        crate::i18n::tr(language, "paste"),
+        "",
+        can_paste,
+        false,
+    ) {
+        action.paste = true;
         ui.close();
     }
     context_menu_separator(ui, palette);
@@ -840,7 +896,12 @@ fn entry_context_menu(
         true,
         false,
     ) {
-        ui.ctx().copy_text(join_path(directory, &entry.name));
+        let path = if remote {
+            join_path(directory, &entry.name)
+        } else {
+            crate::local_fs::join(directory, &entry.name)
+        };
+        ui.ctx().copy_text(path);
         ui.close();
     }
     context_menu_separator(ui, palette);
@@ -1141,7 +1202,13 @@ fn path_suggestions_for(
         .into_iter()
         .filter(|name| name != "." && name != "..")
         .filter(|name| name.to_lowercase().starts_with(&prefix))
-        .map(|name| join_path(&parent, &name))
+        .map(|name| {
+            if remote {
+                join_path(&parent, &name)
+            } else {
+                crate::local_fs::join(&parent, &name)
+            }
+        })
         .filter(|candidate| !same_path(candidate, current, remote))
         .collect::<Vec<_>>();
     suggestions.sort();
@@ -1164,8 +1231,17 @@ fn split_typed_path(input: &str, remote: bool) -> (String, String) {
         } else {
             (String::new(), input.to_owned())
         }
+    } else if cfg!(windows)
+        && input.len() == 2
+        && input.as_bytes()[0].is_ascii_alphabetic()
+        && input.as_bytes()[1] == b':'
+    {
+        (format!("{input}\\"), String::new())
     } else if let Some(index) = input.rfind(['/', '\\']) {
-        (input[..=index].to_owned(), input[index + 1..].to_owned())
+        (
+            crate::local_fs::normalize_local_path(&input[..=index]),
+            input[index + 1..].to_owned(),
+        )
     } else {
         (String::new(), input.to_owned())
     }
@@ -1184,7 +1260,11 @@ fn same_path(candidate: &str, current: &str, remote: bool) -> bool {
     if remote {
         normalize_remote(candidate) == normalize_remote(current)
     } else {
-        let normalize = |path: &str| path.trim_end_matches(['/', '\\']).to_lowercase();
+        let normalize = |path: &str| {
+            crate::local_fs::normalize_local_path(path)
+                .trim_end_matches(['/', '\\'])
+                .to_lowercase()
+        };
         normalize(candidate) == normalize(current)
     }
 }
@@ -1216,7 +1296,7 @@ pub(super) fn parent_path(path: &str, remote: bool) -> String {
 }
 
 pub(super) fn join_path(parent: &str, name: &str) -> String {
-    if parent.ends_with('/') {
+    if parent.ends_with('/') || parent.ends_with('\\') {
         format!("{parent}{name}")
     } else if parent.contains('\\') {
         format!("{parent}\\{name}")
@@ -1279,6 +1359,21 @@ mod tests {
     fn remote_path_suggestions_need_the_parent_listing() {
         let entries = vec![dir_entry("log")];
         assert!(super::path_suggestions_for("/etc/lo", "/var/", &entries, true).is_empty());
+    }
+
+    #[test]
+    fn path_join_does_not_double_a_trailing_windows_separator() {
+        assert_eq!(super::join_path(r"D:\", "abc"), r"D:\abc");
+        assert_eq!(super::join_path(r"D:\abc\", "bcd"), r"D:\abc\bcd");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_root_input_is_split_for_local_suggestions() {
+        assert_eq!(
+            super::split_typed_path(r"D:\\\", false),
+            (r"D:\".to_owned(), String::new())
+        );
     }
 
     #[test]
